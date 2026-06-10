@@ -1,0 +1,1049 @@
+{
+    "nodes": [
+        {
+            "parameters": {
+                "path": "portal-honorix",
+                "responseMode": "responseNode",
+                "options": {}
+            },
+            "type": "n8n-nodes-base.webhook",
+            "typeVersion": 2.1,
+            "position": [
+                -1312,
+                592
+            ],
+            "id": "6ab1b07b-8b50-4f29-9683-bcfa3dd9880f",
+            "name": "Webhook Trigger1",
+            "webhookId": "radar-trigger-2026"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// REGISTRAR EXECUÇÃO (START)\n// Funciona tanto via Webhook quanto via Manual Trigger\n// ══════════════════════════════════════════════════════════\nconst clientData = $('Carregar Config Vertical').first().json;\n\n// Tentar pegar dados do Webhook Trigger; se não rodou (manual exec), usar default\nlet webhookData = {};\ntry {\n  webhookData = $('Webhook Trigger').first().json || {};\n} catch (e) {\n  // Manual trigger: Webhook não foi executado\n  webhookData = { source: 'manual' };\n}\n\nconst executionId = `exec_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;\n\nreturn [{\n  json: {\n    id: executionId,\n    workflow: 'radar-politico',\n    status: 'running',\n    source: webhookData.source || 'manual',\n    started_at: new Date().toISOString(),\n    client_slug: clientData.slug,\n    metadata: {\n      keywords: clientData.keywords,\n      candidates: clientData.monitored_candidates\n    }\n  }\n}];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -864,
+                496
+            ],
+            "id": "041d01ed-b2b7-485c-88b6-2f8d5d1a6d92",
+            "name": "Registrar Execução"
+        },
+        {
+            "parameters": {
+                "url": "=https://api.twitterapi.io/twitter/user/last_tweets?userName={{ $json.handle }}",
+                "sendHeaders": true,
+                "headerParameters": {
+                    "parameters": [
+                        {
+                            "name": "x-api-key",
+                            "value": "new1_46e0756f202641239fd3addce96630b7"
+                        }
+                    ]
+                },
+                "options": {
+                    "batching": {
+                        "batch": {
+                            "batchSize": 1,
+                            "batchInterval": 1500
+                        }
+                    }
+                }
+            },
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.4,
+            "position": [
+                -416,
+                256
+            ],
+            "id": "d6a8a891-4d65-4e0c-8661-03a03f7760d4",
+            "name": "Coletar Tweets Perfis",
+            "retryOnFail": true,
+            "maxTries": 3,
+            "waitBetweenTries": 5000
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// EXTRAIR TWEETS DA API\n// ══════════════════════════════════════════════════════════\nconst out = [];\n\nfunction toISO(v) {\n  if (!v) return new Date().toISOString();\n  const d = new Date(v);\n  return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();\n}\n\nconst entrada = $input.all();\nlet semTweets = 0;\n\nfor (const item of entrada) {\n  const data = item.json || {};\n\n  let lista = [];\n  if (Array.isArray(data.tweets)) lista = data.tweets;\n  else if (data.data && Array.isArray(data.data.tweets)) lista = data.data.tweets;\n  else if (Array.isArray(data.data)) lista = data.data;\n  else if (Array.isArray(data)) lista = data;\n\n  if (!lista.length) {\n    semTweets++;\n    continue;\n  }\n\n  for (const t of lista) {\n    if (!t || (!t.text && !t.full_text)) continue;\n\n    const author = t.author || {};\n    const handle = String(t.userName || author.userName || t.screen_name || '')\n      .replace('@', '').trim();\n    const text = t.text || t.full_text || '';\n    const url = t.url || t.twitterUrl ||\n      (handle && t.id ? `https://x.com/${handle}/status/${t.id}` : '');\n\n    out.push({\n      id: t.id || '',\n      userHandle: handle,\n      userName: author.name || t.name || handle,\n      text: text,\n      url: url,\n      createdAt: t.createdAt || '',\n      isoDate: toISO(t.createdAt),\n      likes: Number(t.likeCount) || 0,\n      retweets: Number(t.retweetCount) || 0,\n      replies: Number(t.replyCount) || 0,\n      quotes: Number(t.quoteCount) || 0,\n      bookmarks: Number(t.bookmarkCount) || 0,\n      views: Number(t.viewCount) || 0,\n      isTweet: true,\n      fonte_coleta: 'perfil'\n    });\n  }\n}\n\nconsole.log(`[Perfis] ${entrada.length} respostas · ${semTweets} sem tweets · ${out.length} tweets extraídos`);\n\nreturn out.map((t) => ({ json: t }));"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -192,
+                256
+            ],
+            "id": "c00f03d3-59f2-47f8-a8ff-bc2a6a1604c8",
+            "name": "Extrair Tweets"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// COLETAR TWEETS POR HASHTAG\n// ══════════════════════════════════════════════════════════\nconst hashtags = [\n  'KikoCaputo',\n  'Caputo2026',\n  'CaputoPrefeito',\n  'KikoDF',\n  'VotaCaputo'\n];\n\nconst results = [];\nfor (const tag of hashtags) {\n  try {\n    const response = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `https://api.twitterapi.io/twitter/search/hashtag?hashtag=${tag}&count=50`,\n      headers: {\n        'x-api-key': 'new1_46e0756f202641239fd3addce96630b7'\n      },\n      json: true,\n      timeout: 10000\n    });\n    \n    if (response && response.tweets) {\n      console.log(`[Hashtag] #${tag}: ${response.tweets.length} tweets`);\n      results.push(...response.tweets.map(t => ({\n        ...t,\n        fonte_coleta: 'hashtag',\n        hashtag_origem: tag,\n        isTweet: true\n      })));\n    }\n  } catch (error) {\n    console.log(`[Hashtag] Erro #${tag}:`, error.message);\n  }\n}\n\nconsole.log(`[Hashtag] Total: ${results.length} tweets`);\nreturn results.map(t => ({ json: t }));"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -192,
+                448
+            ],
+            "id": "085dda9e-4588-4977-96cb-d70f5ea7183e",
+            "name": "Coletar Tweets Hashtags"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// COLETAR TWEETS POR BUSCA (PALAVRAS-CHAVE)\n// ══════════════════════════════════════════════════════════\nconst clientData = $('Carregar Config Vertical').first().json;\nconst keywords = clientData.keywords || ['kiko caputo'];\n\nconst results = [];\nfor (const keyword of keywords) {\n  try {\n    const response = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `https://api.twitterapi.io/twitter/search?query=${encodeURIComponent(keyword)}&count=100`,\n      headers: {\n        'x-api-key': 'new1_46e0756f202641239fd3addce96630b7'\n      },\n      json: true,\n      timeout: 15000\n    });\n    \n    if (response && response.tweets) {\n      console.log(`[Busca] \"${keyword}\": ${response.tweets.length} tweets`);\n      results.push(...response.tweets.map(t => ({\n        ...t,\n        fonte_coleta: 'busca',\n        keyword_origem: keyword,\n        isTweet: true\n      })));\n    }\n  } catch (error) {\n    console.log(`[Busca] Erro \"${keyword}\":`, error.message);\n  }\n}\n\nconsole.log(`[Busca] Total: ${results.length} tweets`);\nreturn results.map(t => ({ json: t }));"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -192,
+                640
+            ],
+            "id": "918375ee-4635-4846-95ad-2fd3e400f266",
+            "name": "Coletar Tweets Busca"
+        },
+        {
+            "parameters": {
+                "numberInputs": 4
+            },
+            "type": "n8n-nodes-base.merge",
+            "typeVersion": 3.2,
+            "position": [
+                32,
+                512
+            ],
+            "id": "fe2694de-3ead-4e14-8709-47782e56c9bd",
+            "name": "Merge Tweets"
+        },
+        {
+            "parameters": {},
+            "type": "n8n-nodes-base.merge",
+            "typeVersion": 3.2,
+            "position": [
+                256,
+                384
+            ],
+            "id": "4df21f79-35ca-4f66-a413-eac90615dab9",
+            "name": "Merge All"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// MERGE & DEDUPE\n// ══════════════════════════════════════════════════════════\nconst allItems = $input.all().map(i => i.json);\n\nconst tweets = allItems.filter(i => \n  i.isTweet || i.userHandle || i.username || i.fonte_coleta\n);\n\nconst noticias = allItems.filter(i => \n  i.title && !i.isTweet && !i.userHandle\n);\n\nconst tweetsUnicos = [];\nconst tweetIds = new Set();\n\nfor (const t of tweets) {\n  const id = t.id || t.url || `${t.userHandle}_${(t.text || '').substring(0, 50)}`;\n  if (!tweetIds.has(id)) {\n    tweetIds.add(id);\n    tweetsUnicos.push(t);\n  }\n}\n\nconst noticiasUnicas = [];\nconst noticiasUrls = new Set();\n\nfor (const n of noticias) {\n  const url = n.link || n.url;\n  if (url && !noticiasUrls.has(url)) {\n    noticiasUrls.add(url);\n    noticiasUnicas.push(n);\n  }\n}\n\nconsole.log(`[Dedupe] Tweets: ${tweets.length} → ${tweetsUnicos.length}`);\nconsole.log(`[Dedupe] Notícias: ${noticias.length} → ${noticiasUnicas.length}`);\n\nreturn [{\n  json: {\n    tweets: tweetsUnicos,\n    noticias: noticiasUnicas\n  }\n}];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                480,
+                384
+            ],
+            "id": "e52d7b8b-35ad-4f79-8199-dc000c74b7fb",
+            "name": "Dedupe"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// ANÁLISE DE SENTIMENTO · IA & BUSINESS (Ollama local)\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\nconst tweetsParaAnalisar = (data.tweets || [])\n  .sort((a, b) => ((b.likes || 0) + (b.retweets || 0)) - ((a.likes || 0) + (a.retweets || 0)))\n  .slice(0, 100);\n\nconst itens = tweetsParaAnalisar.map((t, i) => ({\n  index:    i + 1,\n  texto:    (t.text || t.fullText || '').substring(0, 300),\n  entities: (t.entities || t.candidatos || [])    // ← guard duplo\n}));\n\nconst prompt = `Você é um analista do ecossistema de IA & Business. Classifique o sentimento de mercado dos textos abaixo.\n\nUse a seguinte escala:\n- BULLISH (+0.4 a +1.0): otimismo sobre tecnologia/empresa, lançamentos positivos, funding bem-sucedido, adoção em alta, hype produtivo\n- NEUTRO  (-0.3 a +0.3): factual, anúncios técnicos, papers, comentários descritivos\n- BEARISH (-0.4 a -1.0): críticas, falhas técnicas, layoffs, regulação restritiva, polêmicas, perda de market share\n\nTextos:\n${itens.map(item => `${item.index}. [${(item.entities || []).join(', ') || 'sem entidade'}] ${item.texto}`).join('\\n\\n')}\n\nRetorne APENAS um array JSON (sem markdown, sem crases, sem texto antes/depois):\n[{\"index\": 1, \"sentimento\": 0.5, \"label\": \"bullish\"}, ...]\n\nREGRAS:\n- sentimento: número entre -1.0 e +1.0\n- label: APENAS \"bullish\", \"neutro\" ou \"bearish\"`;\n\ntry {\n  const aiResponse = await this.helpers.httpRequest({\n    method: 'POST',\n    url: 'http://localhost:11434/api/generate',\n    body: {\n      model: 'cogito-2.1:671b',\n      prompt: prompt,\n      stream: false,\n      options: { temperature: 0.3 }\n    },\n    json: true,\n    timeout: 60000\n  });\n\n  let responseText = (aiResponse.response || '').replace(/```json|```/g, '').trim();\n  const arrayMatch = responseText.match(/\\[[\\s\\S]*\\]/);\n\n  if (!arrayMatch) throw new Error('Resposta inválida do modelo');\n\n  const sentimentos = JSON.parse(arrayMatch[0]);\n  console.log(`[Sentimento] Analisados: ${sentimentos.length}/${tweetsParaAnalisar.length}`);\n\n  // Mapear de volta nos tweets originais\n  const tweetsComSentimento = (data.tweets || []).map((t, i) => {\n    if (i < tweetsParaAnalisar.length) {\n      const sent = sentimentos.find(s => s.index === i + 1);\n      if (sent) {\n        return {\n          ...t,\n          sentimento:       sent.sentimento,\n          sentimento_label: sent.label || 'neutro'\n        };\n      }\n    }\n    return { ...t, sentimento: 0, sentimento_label: 'neutro' };\n  });\n\n  // Distribuição pra log\n  const dist = { bullish: 0, neutro: 0, bearish: 0 };\n  tweetsComSentimento.forEach(t => { dist[t.sentimento_label] = (dist[t.sentimento_label] || 0) + 1; });\n  console.log(`[Sentimento] Distribuição: 🟢${dist.bullish} 🟡${dist.neutro} 🔴${dist.bearish}`);\n\n  return [{ json: { ...data, tweets: tweetsComSentimento } }];\n\n} catch (error) {\n  console.error('[Sentimento] Erro:', error.message);\n  return [{\n    json: {\n      ...data,\n      tweets: (data.tweets || []).map(t => ({ ...t, sentimento: 0, sentimento_label: 'neutro' }))\n    }\n  }];\n}"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                928,
+                384
+            ],
+            "id": "7fd6335c-13f4-432a-87f9-86c91b5fc127",
+            "name": "Analisar Sentimento"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// CLASSIFICAÇÃO POR PERÍODO DO DIA\n// Categoriza tweets em manhã (6-12) / tarde (12-18) / noite (18-6)\n// Útil para mapear horários de pico de discussão\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\nfunction classificarPeriodo(timestamp) {\n  const d = new Date(timestamp);\n  if (isNaN(d.getTime())) return 'tarde'; // fallback se timestamp inválido\n  const hora = d.getHours();\n  if (hora >= 6  && hora < 12) return 'manha';\n  if (hora >= 12 && hora < 18) return 'tarde';\n  return 'noite';\n}\n\nconst tweetsClassificados = (data.tweets || []).map(t => ({\n  ...t,\n  periodo: classificarPeriodo(t.timestamp || t.createdAt || t.isoDate || Date.now())\n}));\n\nconst tweetsPorPeriodo = {\n  manha: tweetsClassificados.filter(t => t.periodo === 'manha'),\n  tarde: tweetsClassificados.filter(t => t.periodo === 'tarde'),\n  noite: tweetsClassificados.filter(t => t.periodo === 'noite')\n};\n\nconsole.log(`[Período] M:${tweetsPorPeriodo.manha.length} T:${tweetsPorPeriodo.tarde.length} N:${tweetsPorPeriodo.noite.length}`);\n\nreturn [{ json: { ...data, tweets: tweetsClassificados, tweets_por_periodo: tweetsPorPeriodo } }];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1152,
+                384
+            ],
+            "id": "e314671c-a949-48e0-8de5-6c8bfe30b308",
+            "name": "Classificar Período"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// GERAR HEATMAP DE ENTIDADES\n// 2 visualizações:\n//   - heatmap_periodos: entidades × períodos do dia (3 colunas)\n//   - heatmap_dias:     entidades × últimos 7 dias (7 colunas)\n//   - heatmap_categorias: categorias × períodos (overview macro)\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\nconst tweets = data.tweets || [];\n\n// ───────────────────────────────────────────────────────\n// Identificar top entidades (por menções) para o eixo Y do heatmap\n// ───────────────────────────────────────────────────────\nconst contagemEntidades = new Map();\ntweets.forEach(t => {\n  (t.entities || []).forEach(e => contagemEntidades.set(e, (contagemEntidades.get(e) || 0) + 1));\n});\n\nconst topEntidades = [...contagemEntidades.entries()]\n  .sort((a, b) => b[1] - a[1])\n  .slice(0, 15)               // top 15 mais mencionadas\n  .map(([nome]) => nome);\n\nconst periodos = ['manha', 'tarde', 'noite'];\n\n// ───────────────────────────────────────────────────────\n// Heatmap 1: Entidades × Períodos do dia\n// ───────────────────────────────────────────────────────\nconst heatmapPeriodos = topEntidades.map(entidade => {\n  const celulas = periodos.map(periodo => {\n    const count = tweets.filter(t =>\n      t.periodo === periodo && (t.entities || []).includes(entidade)\n    ).length;\n    return { label: periodo.charAt(0).toUpperCase() + periodo.slice(1), valor: count };\n  });\n  return {\n    entidade,\n    celulas,\n    total: celulas.reduce((s, c) => s + c.valor, 0)\n  };\n});\n\n// ───────────────────────────────────────────────────────\n// Heatmap 2: Entidades × Últimos 7 dias\n// ───────────────────────────────────────────────────────\nconst hoje = new Date();\nconst dias = [];\nfor (let i = 6; i >= 0; i--) {\n  const d = new Date(hoje);\n  d.setDate(d.getDate() - i);\n  dias.push({\n    label: `${d.getDate()}/${d.getMonth() + 1}`,\n    full:  d.toISOString().split('T')[0]\n  });\n}\n\nconst heatmapDias = topEntidades.map(entidade => {\n  const celulas = dias.map(dia => {\n    const count = tweets.filter(t => {\n      try {\n        const td = new Date(t.timestamp || t.createdAt || t.isoDate)\n          .toISOString().split('T')[0];\n        return td === dia.full && (t.entities || []).includes(entidade);\n      } catch (e) { return false; }\n    }).length;\n    return { label: dia.label, valor: count };\n  });\n  return { entidade, celulas };\n});\n\n// ───────────────────────────────────────────────────────\n// Heatmap 3: Categorias × Períodos (macro view)\n// ───────────────────────────────────────────────────────\nconst todasCategorias = [...new Set(\n  tweets.flatMap(t => t.categories || [])\n)];\n\nconst heatmapCategorias = todasCategorias.map(categoria => {\n  const celulas = periodos.map(periodo => {\n    const count = tweets.filter(t =>\n      t.periodo === periodo && (t.categories || []).includes(categoria)\n    ).length;\n    return { label: periodo.charAt(0).toUpperCase() + periodo.slice(1), valor: count };\n  });\n  return {\n    categoria,\n    celulas,\n    total: celulas.reduce((s, c) => s + c.valor, 0)\n  };\n}).sort((a, b) => b.total - a.total);\n\nconsole.log(`[Heatmap] ${topEntidades.length} entidades · ${todasCategorias.length} categorias`);\n\nreturn [{ json: {\n  ...data,\n  heatmap:             heatmapPeriodos,\n  heatmap_dias:        heatmapDias,\n  heatmap_categorias:  heatmapCategorias\n} }];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1376,
+                384
+            ],
+            "id": "e3f408b3-ea2c-43a8-a4cb-10b943e3eaae",
+            "name": "Gerar Heatmap"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// CALCULAR MÉTRICAS · IA & BUSINESS\n// KPIs que vão pro frontend (header, cards de Overview)\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\nconst tweets = data.tweets || [];\nconst noticias = data.noticias || [];\n\n// ───────────────────────────────────────────────────────\n// Volumes básicos\n// ───────────────────────────────────────────────────────\nconst totalTweets   = tweets.length;\nconst totalNoticias = noticias.length;\n\nconst tweetsPorPeriodo = {\n  manha: tweets.filter(t => t.periodo === 'manha').length,\n  tarde: tweets.filter(t => t.periodo === 'tarde').length,\n  noite: tweets.filter(t => t.periodo === 'noite').length\n};\n\nconst totalMencoes = tweets.reduce((sum, t) => sum + ((t.entities || []).length), 0);\n\n// ───────────────────────────────────────────────────────\n// Sentimento agregado (bullish / neutro / bearish)\n// ───────────────────────────────────────────────────────\nconst tweetsComSentimento = tweets.filter(t => t.sentimento !== undefined);\nconst sentimentoMedio = tweetsComSentimento.length > 0\n  ? tweetsComSentimento.reduce((sum, t) => sum + (t.sentimento || 0), 0) / tweetsComSentimento.length\n  : 0;\n\nconst distribuicaoSentimento = {\n  bullish: tweets.filter(t => (t.sentimento || 0) > 0.3).length,\n  neutro:  tweets.filter(t => Math.abs(t.sentimento || 0) <= 0.3).length,\n  bearish: tweets.filter(t => (t.sentimento || 0) < -0.3).length\n};\n\nconst engajamentoTotal = tweets.reduce((sum, t) =>\n  sum + (t.likes || 0) + (t.retweets || 0) + (t.replies || 0), 0\n);\n\n// ───────────────────────────────────────────────────────\n// Top entidades (por menções, sentimento médio e engajamento)\n// ───────────────────────────────────────────────────────\nconst mencoesPorEntidade = {};\n\nfor (const t of tweets) {\n  const tipoMap = {};\n  (t.entities || []).forEach((e, idx) => {\n    tipoMap[e] = (t.entity_types || [])[idx] || 'unknown';\n  });\n\n  for (const e of (t.entities || [])) {\n    if (!mencoesPorEntidade[e]) {\n      mencoesPorEntidade[e] = {\n        nome: e,\n        tipo: tipoMap[e] || 'unknown',\n        mencoes: 0,\n        sentimentos: [],\n        engajamento: 0,\n        bullish: 0,\n        bearish: 0\n      };\n    }\n    mencoesPorEntidade[e].mencoes++;\n    mencoesPorEntidade[e].sentimentos.push(t.sentimento || 0);\n    mencoesPorEntidade[e].engajamento += (t.likes || 0) + (t.retweets || 0);\n    if ((t.sentimento || 0) > 0.3)  mencoesPorEntidade[e].bullish++;\n    if ((t.sentimento || 0) < -0.3) mencoesPorEntidade[e].bearish++;\n  }\n}\n\nconst top10 = Object.values(mencoesPorEntidade)\n  .map(c => ({\n    nome:        c.nome,\n    tipo:        c.tipo,\n    mencoes:     c.mencoes,\n    sentimento:  c.sentimentos.length > 0\n      ? Math.round((c.sentimentos.reduce((a, b) => a + b, 0) / c.sentimentos.length) * 100) / 100\n      : 0,\n    bullish_count: c.bullish,\n    bearish_count: c.bearish,\n    engajamento:   c.engajamento,\n    score:         Math.min(100, Math.round((c.mencoes * 5) + (c.engajamento / 100)))\n  }))\n  .sort((a, b) => b.score - a.score)\n  .slice(0, 10);\n\n// ───────────────────────────────────────────────────────\n// Volumes por categoria (LLMs, Big Tech, Robotics, etc.)\n// ───────────────────────────────────────────────────────\nconst volumePorCategoria = {};\ntweets.forEach(t => {\n  (t.categories || []).forEach(cat => {\n    volumePorCategoria[cat] = (volumePorCategoria[cat] || 0) + 1;\n  });\n});\n\nconst categoriasRanqueadas = Object.entries(volumePorCategoria)\n  .map(([categoria, volume]) => ({ categoria, volume }))\n  .sort((a, b) => b.volume - a.volume);\n\n// ───────────────────────────────────────────────────────\n// Tickers de bolsa mencionados (extraídos do texto)\n// ───────────────────────────────────────────────────────\nconst tickersDetectados = new Map();\ntweets.forEach(t => {\n  const matches = (t.text || '').matchAll(/\\$([A-Z]{2,5})\\b/g);\n  for (const m of matches) {\n    tickersDetectados.set(m[1], (tickersDetectados.get(m[1]) || 0) + 1);\n  }\n});\nconst topTickers = [...tickersDetectados.entries()]\n  .sort((a, b) => b[1] - a[1])\n  .slice(0, 10)\n  .map(([ticker, mencoes]) => ({ ticker: `$${ticker}`, mencoes }));\n\n// ───────────────────────────────────────────────────────\n// Payload final\n// ───────────────────────────────────────────────────────\nconst metrics = {\n  total_tweets:           totalTweets,\n  total_noticias:         totalNoticias,\n  tweets_manha:           tweetsPorPeriodo.manha,\n  tweets_tarde:           tweetsPorPeriodo.tarde,\n  tweets_noite:           tweetsPorPeriodo.noite,\n  total_mencoes:          totalMencoes,\n  sentimento_medio:       Math.round(sentimentoMedio * 100) / 100,\n  distribuicao_sentimento: distribuicaoSentimento,\n  engajamento_total:      engajamentoTotal,\n  top10:                  top10,\n  categorias:             categoriasRanqueadas,\n  tickers:                topTickers\n};\n\nconsole.log(`[Métricas] ${totalTweets} tweets · ${totalNoticias} notícias · ${totalMencoes} menções`);\nconsole.log(`[Métricas] Sentimento: 🟢${distribuicaoSentimento.bullish} 🟡${distribuicaoSentimento.neutro} 🔴${distribuicaoSentimento.bearish}`);\nconsole.log(`[Métricas] Top 3: ${top10.slice(0,3).map(t => `${t.nome}(${t.mencoes})`).join(' · ')}`);\n\nreturn [{ json: { ...data, metrics } }];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1600,
+                384
+            ],
+            "id": "c22d828b-b8fe-4a6c-b39a-42be36e39e8f",
+            "name": "Calcular Métricas"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// PREPARAR RESPOSTA FINAL (com análises IA)\n// ══════════════════════════════════════════════════════════\nconst respostas = $input.all();\n\nlet n8nExecutionId = 'unknown';\ntry {\n  const executionData = $('Registrar Execução').first().json;\n  n8nExecutionId = executionData.id || 'unknown';\n} catch (e) {}\n\n// Combinar resultados do Supabase + análises IA por workspace\nconst resultados = respostas.map(r => {\n  const data = r.json || {};\n  \n  // Pegar resultado do Enviar para Supabase para este workspace\n  let supabaseData = {};\n  try {\n    const allSupabase = $('Enviar para Supabase').all();\n    const match = allSupabase.find(s => s.json.workspace === data.workspace || s.json.workspace === data.workspace_slug);\n    if (match) supabaseData = match.json;\n  } catch (e) {}\n\n  return {\n    workspace: data.workspace || data.workspace_slug || 'unknown',\n    success: data.success !== false,\n    tweets_processados: supabaseData.tweets_processados || 0,\n    noticias_processadas: supabaseData.noticias_processadas || 0,\n    analises_inseridas: data.analises_inseridas || 0,\n    execution_id: supabaseData.execution_id\n  };\n});\n\nreturn [{\n  json: {\n    success: true,\n    n8n_execution_id: n8nExecutionId,\n    timestamp: new Date().toISOString(),\n    workspaces: resultados,\n    total: {\n      tweets: resultados.reduce((s, r) => s + r.tweets_processados, 0),\n      noticias: resultados.reduce((s, r) => s + r.noticias_processadas, 0),\n      analises: resultados.reduce((s, r) => s + r.analises_inseridas, 0)\n    }\n  }\n}];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                3200,
+                240
+            ],
+            "id": "e13ce581-dd36-4f73-af5b-88932d27f849",
+            "name": "Preparar Resposta"
+        },
+        {
+            "parameters": {
+                "respondWith": "json",
+                "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+                "options": {}
+            },
+            "type": "n8n-nodes-base.respondToWebhook",
+            "typeVersion": 1.5,
+            "position": [
+                3424,
+                240
+            ],
+            "id": "14a39be5-53b2-49ee-a8f3-4058091f20fd",
+            "name": "Respond to Webhook1"
+        },
+        {
+            "parameters": {
+                "method": "POST",
+                "url": "https://ukbropscfhsootbiloge.supabase.co/rest/v1/rpc/salvar_payload_n8n",
+                "authentication": "predefinedCredentialType",
+                "nodeCredentialType": "supabaseApi",
+                "sendHeaders": true,
+                "headerParameters": {
+                    "parameters": [
+                        {
+                            "name": "Content-Type",
+                            "value": "application/json"
+                        },
+                        {
+                            "name": "Prefer",
+                            "value": "return=representation"
+                        },
+                        {
+                            "name": "Content-Profile",
+                            "value": "revista_timeline"
+                        }
+                    ]
+                },
+                "sendBody": true,
+                "specifyBody": "json",
+                "jsonBody": "={\n  \"vertical_slug\": \"{{ $json.vertical_slug }}\",\n  \"payload\": {\n    \"tweets\":             {{ JSON.stringify($json.tweets) }},\n    \"noticias\":           {{ JSON.stringify($json.noticias) }},\n    \"top10\":              {{ JSON.stringify($json.top10) }},\n    \"metrics\":            {{ JSON.stringify($json.metrics) }},\n    \"heatmap\":            {{ JSON.stringify($json.heatmap) }},\n    \"heatmap_dias\":       {{ JSON.stringify($json.heatmap_dias) }},\n    \"heatmap_categorias\": {{ JSON.stringify($json.heatmap_categorias || []) }}\n  }\n}",
+                "options": {
+                    "response": {
+                        "response": {
+                            "responseFormat": "json"
+                        }
+                    },
+                    "timeout": 60000
+                }
+            },
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.4,
+            "position": [
+                2112,
+                240
+            ],
+            "id": "456aebdd-1d76-47da-951e-e53210817f14",
+            "name": "Enviar para Supabase",
+            "retryOnFail": true,
+            "maxTries": 3,
+            "waitBetweenTries": 3000,
+            "credentials": {
+                "supabaseApi": {
+                    "id": "dBTFW9cZ9ivLX91R",
+                    "name": "Honorix Supabase"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "promptType": "define",
+                "text": "==Você é um analista sênior de inteligência sobre IA & Business. Sua missão: ler o ambiente das últimas 24h e produzir de 3 a 5 análises temáticas estruturadas para o feed Honorix Pulse.\n\n═══════════════════════════════════════════════════════════\nCONTEXTO DA EXECUÇÃO\n═══════════════════════════════════════════════════════════\nVERTICAL: {{ $json.vertical_slug || 'global' }}\nIDIOMA DE SAÍDA: português do Brasil (mesmo p/ fatos em inglês — traduza)\nDATA DE REFERÊNCIA: {{ $now.toISO() }}\n\n{{ $json.vertical_slug === 'brasil' \n  ? '⚠️ RECORTE BRASIL: foque em movimentações do ecossistema brasileiro de IA & Business (startups BR, big techs operando no BR, fintechs locais, reguladores nacionais como ANPD/CADE/BACEN, figuras-chave brasileiras). Mesmo com volume menor de fontes que o global, produza no mínimo 3 análises se houver pelo menos 5 notícias ou 10 tweets relevantes. Priorize cobertura editorial brasileira (Exame, InfoMoney, Brazil Journal, Neofeed, TecMundo, Startse).'\n  : '🌎 RECORTE GLOBAL: foque em movimentações worldwide do ecossistema de IA (labs em SF/London/Paris/Beijing, big techs, hardware AI, hyperscalers, fundadores e CEOs de impacto global).'\n}}\n\n═══════════════════════════════════════════════════════════\nTOP ENTIDADES (últimas 24h)\n═══════════════════════════════════════════════════════════\n{{ ($('Agregar por Vertical').itemMatching($itemIndex)?.json?.top10 || []).slice(0,10).map(t => `• ${t.nome} [${t.tipo}] — ${t.mencoes} menções · score ${t.score} · sentimento médio ${t.sentimento}`).join('\\n') || '(nenhuma entidade identificada)' }}\n\n═══════════════════════════════════════════════════════════\nCATEGORIAS DE MAIOR VOLUME\n═══════════════════════════════════════════════════════════\n{{ ($('Agregar por Vertical').itemMatching($itemIndex)?.json?.metrics?.categorias || []).slice(0,6).map(c => `${c.categoria} (${c.volume})`).join(' · ') || '(sem categorias)' }}\n\n═══════════════════════════════════════════════════════════\nTICKERS MENCIONADOS\n═══════════════════════════════════════════════════════════\n{{ ($('Agregar por Vertical').itemMatching($itemIndex)?.json?.metrics?.tickers || []).slice(0,8).map(t => `${t.ticker}(${t.mencoes})`).join(' · ') || '(nenhum)' }}\n\n═══════════════════════════════════════════════════════════\nNOTÍCIAS RECENTES (use APENAS estas URLs em `fontes_urls`)\n═══════════════════════════════════════════════════════════\n{{ ($('Agregar por Vertical').itemMatching($itemIndex)?.json?.noticias || []).slice(0,15).map((n,i) => `${i+1}. [${n.fonte}] ${n.titulo}\\n   ↳ ${n.url}`).join('\\n') || '(nenhuma notícia coletada)' }}\n\n═══════════════════════════════════════════════════════════\nSINAIS SOCIAIS DE MAIOR ENGAJAMENTO\n═══════════════════════════════════════════════════════════\n{{ (() => { const w = $('Agregar por Vertical').itemMatching($itemIndex)?.json || {}; const todos = [...(w.tweets?.manha||[]), ...(w.tweets?.tarde||[]), ...(w.tweets?.noite||[])]; return todos.sort((a,b)=>((b.likes||0)+(b.retweets||0))-((a.likes||0)+(a.retweets||0))).slice(0,10).map(t => `- @${t.autor?.handle||'?'} [${t.sentimento}]: ${(t.texto||'').substring(0,200)} (${t.likes||0} likes · ${t.retweets||0} RT)`).join('\\n') || '(nenhum sinal)'; })() }}\n\n═══════════════════════════════════════════════════════════\nINSTRUÇÕES\n═══════════════════════════════════════════════════════════\n1. Produza de 3 a 5 análises temáticas (mínimo 3, máximo 5).\n2. Cada análise AGRUPA notícias/sinais sobre o mesmo evento (lançamento, funding, paper, polêmica, regulação, M&A, etc.).\n3. Ordem de prioridade dos temas:\n   (a) Movimentações que afetam o mercado/setor inteiro\n   (b) Lançamentos de modelos/produtos\n   (c) Funding & M&A\n   (d) Regulação e policy\n   (e) Pesquisa relevante (papers, benchmarks)\n   (f) Polêmicas/debates de figuras-chave\n4. NUNCA invente fatos, URLs, números ou citações. Use APENAS o material acima.\n5. Se houver < 3 temas claros, agrupe notícias correlatas em temas mais amplos para chegar a 3 análises. Ex: 2 funding pequenos + 1 contratação executiva = 1 análise sobre \"movimento de capital no setor X\".\n6. Para `entidades`, use APENAS nomes que apareçam em TOP ENTIDADES acima.\n7. Para `fontes_urls`, use APENAS URLs presentes em NOTÍCIAS RECENTES.\n8. Para `tickers`, extraia símbolos com $ (ex: $NVDA, $MSFT) do material — não invente.\n\n═══════════════════════════════════════════════════════════\nSCHEMA DE SAÍDA (rígido)\n═══════════════════════════════════════════════════════════\nRETORNE APENAS JSON PURO, SEM MARKDOWN, SEM ```json, SEM TEXTO ANTES OU DEPOIS.\nA primeira linha deve começar com `{` e a última terminar com `}`.\n\n{\n  \"analises\": [\n    {\n      \"titulo\": \"string até 80 chars, sem aspas internas, manchete jornalística\",\n      \"resumo\": \"1 a 3 frases (máx 400 chars) explicando o tema e por que importa\",\n      \"categoria\": \"uma das: LLMs | Agents | Robotics | Healthcare | Fintech | Hardware | Open Source | Funding | M&A | Policy | Research | Enterprise | Startup | Product Launch\",\n      \"topicos\": [\"3 a 6 palavras-chave em lowercase, sem #\"],\n      \"sentimento\": \"bullish | neutro | bearish\",\n      \"impacto\": \"critico | alto | medio | baixo\",\n      \"num_fontes\": 1,\n      \"fontes_urls\": [\"URLs reais do bloco NOTÍCIAS RECENTES\"],\n      \"entidades\": [\"nomes presentes em TOP ENTIDADES, máx 8\"],\n      \"tickers\": [\"$NVDA\", \"máx 5, ou [] se nenhum\"],\n      \"watch_for\": \"1 frase curta (máx 200 chars) sobre desdobramento esperado nos próximos dias\"\n    }\n  ]\n}\n\n═══════════════════════════════════════════════════════════\nREGRAS DE VALOR (qualquer violação derruba o item)\n═══════════════════════════════════════════════════════════\n- sentimento — bullish: otimismo, lançamentos positivos, funding bem-sucedido, adoção em alta\n                neutro:  factual, anúncios técnicos, papers\n                bearish: críticas, falhas, layoffs, regulação restritiva\n- impacto    — critico: move o setor inteiro (AGI claims, marco histórico, regulação global)\n                alto:    lançamento grande, M&A relevante, funding > US$ 1 bi\n                medio:   evento setorial significativo\n                baixo:   nota lateral\n- num_fontes — inteiro >= 1, deve ser IGUAL ao tamanho de `fontes_urls`\n- categoria  — APENAS uma das 14 opções acima, exatamente como escritas\n- topicos    — array de strings lowercase, sem hashtag, sem emoji\n- Se faltar dado para preencher um campo opcional, use [] (arrays) ou \"\" (strings) — NUNCA null.\n\n═══════════════════════════════════════════════════════════\nFORMATO DE RESPOSTA — CRÍTICO\n═══════════════════════════════════════════════════════════\n- Sua resposta INTEIRA deve ser um único objeto JSON válido.\n- O PRIMEIRO caractere DEVE ser `{`. O ÚLTIMO caractere DEVE ser `}`.\n- PROIBIDO: três crases, a palavra `json` antes do objeto, qualquer texto, qualquer comentário, qualquer explicação antes ou depois.\n- Se você incluir markdown fences, o sistema vai falhar silenciosamente e a vertical inteira fica sem análises hoje.\n- Validação interna: antes de responder, verifique que sua resposta começa com `{` e termina com `}`. Se não começar, recomece a resposta.",
+                "messages": {
+                    "messageValues": []
+                },
+                "batching": {}
+            },
+            "type": "@n8n/n8n-nodes-langchain.chainLlm",
+            "typeVersion": 1.7,
+            "position": [
+                2400,
+                128
+            ],
+            "id": "c90bc3ba-6452-4032-84e9-fe4cd48440b8",
+            "name": "Gerar Análises IA"
+        },
+        {
+            "parameters": {
+                "model": {
+                    "__rl": true,
+                    "value": "claude-haiku-4-5-20251001",
+                    "mode": "list",
+                    "cachedResultName": "Claude Haiku 4.5"
+                },
+                "options": {
+                    "maxTokensToSample": 2500,
+                    "temperature": 0.3
+                }
+            },
+            "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+            "typeVersion": 1.3,
+            "position": [
+                2480,
+                352
+            ],
+            "id": "5f65d60f-23b2-46e2-98dc-a9a8abbe0118",
+            "name": "Claude Haiku 4.5",
+            "credentials": {
+                "anthropicApi": {
+                    "id": "mkvneZ6KlcmQ8qHz",
+                    "name": "Portal claude nyk"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// COLETAR NOTÍCIAS RSS · IA & BUSINESS\n// Versão com extração de imagens (7 estratégias) + FILTRO DE RECÊNCIA\n// ══════════════════════════════════════════════════════════\nconst httpRequest = this.helpers.httpRequest.bind(this.helpers);\n\nconst feeds = [\n  // ─── Internacionais (Global) - Tech & AI ───\n  { url: 'https://techcrunch.com/category/artificial-intelligence/feed/',           source: 'TechCrunch AI' },\n  { url: 'https://techcrunch.com/feed/',                                            source: 'TechCrunch Geral' },\n  { url: 'https://venturebeat.com/category/ai/feed/',                               source: 'VentureBeat AI' },\n  { url: 'https://www.wired.com/feed/category/business/latest/rss',                 source: 'WIRED Business' },\n  { url: 'https://www.forbes.com/innovation/feed/',                                 source: 'Forbes Innovation' },\n  { url: 'https://www.forbes.com/business/feed/',                                   source: 'Forbes Business' },\n  { url: 'https://www.technologyreview.com/feed/',                                  source: 'MIT Technology Review' },\n  { url: 'https://www.mckinsey.com/insights/rss',                                   source: 'McKinsey Insights' },\n  { url: 'http://feeds.harvardbusiness.org/harvardbusiness/ideacast',               source: 'HBR IdeaCast' },\n  { url: 'https://stratechery.com/feed/',                                           source: 'Stratechery (Ben Thompson)' },\n  { url: 'https://www.theverge.com/rss/index.xml',                                  source: 'The Verge' },\n  { url: 'https://feeds.arstechnica.com/arstechnica/index',                         source: 'Ars Technica' },\n\n  // ─── Global: WSJ / FT / Economist / Bloomberg ───\n  { url: 'https://feeds.a.dj.com/rss/RSSWSJD.xml',                                  source: 'WSJ Tech' },\n  { url: 'https://feeds.a.dj.com/rss/WSJcomUSBusiness.xml',                         source: 'WSJ U.S. Business' },\n  { url: 'https://www.ft.com/technology?format=rss',                                source: 'Financial Times Tech' },\n  { url: 'https://www.ft.com/rss/home',                                             source: 'Financial Times Home' },\n  { url: 'https://www.economist.com/business/rss.xml',                              source: 'The Economist Business' },\n  { url: 'https://www.economist.com/science-and-technology/rss.xml',                source: 'The Economist Science & Tech' },\n  { url: 'https://feeds.bloomberg.com/technology/news.rss',                         source: 'Bloomberg Technology' },\n\n  // ─── Nacionais (Brasil) - IA & Tecnologia ───\n  { url: 'https://exame.com/inteligencia-artificial/rss',                           source: 'Exame IA' },\n  { url: 'https://exame.com/tecnologia/rss',                                        source: 'Exame Tecnologia' },\n  { url: 'https://exame.com/negocios/rss',                                          source: 'Exame Negócios' },\n  { url: 'https://forbes.com.br/noticias-sobre/ia/feed/',                           source: 'Forbes Brasil IA' },\n  { url: 'https://rss.tecmundo.com.br/feed',                                        source: 'TecMundo' },\n  { url: 'https://feeds.feedburner.com/canaltech',                                  source: 'Canaltech' },\n  { url: 'https://olhardigital.com.br/feed/',                                       source: 'Olhar Digital' },\n  { url: 'https://www.inovacaotecnologica.com.br/boletim/rss.xml',                  source: 'Inovação Tecnológica' },\n  { url: 'https://www.techtudo.com.br/feed/',                                       source: 'TechTudo' },\n  { url: 'https://diolinux.com.br/feed/',                                           source: 'Diolinux' },\n  { url: 'https://www.hardware.com.br/feed/',                                       source: 'Hardware.com.br' },\n  { url: 'https://tudocelular.com/feed/',                                           source: 'TudoCelular' },\n  { url: 'https://nextpit.com.br/feed/main.xml',                                    source: 'NextPit Brasil' },\n  { url: 'https://feeds.feedburner.com/oficinadanet',                               source: 'Oficina da Net' },\n  { url: 'https://feeds.folha.uol.com.br/tec/rss091.xml',                           source: 'Folha Tec' },\n\n  // ─── Nacionais (Brasil) - Negócios & Economia ───\n  { url: 'https://pox.globo.com/rss/valor',                                         source: 'Valor Econômico' },\n  { url: 'https://pox.globo.com/rss/valorinveste',                                  source: 'Valor Investe' },\n  { url: 'https://www.infomoney.com.br/feed/',                                      source: 'InfoMoney' },\n  { url: 'https://www.infomoney.com.br/business/feed/',                             source: 'InfoMoney Business' },\n  { url: 'https://www.infomoney.com.br/brasil/feed/',                               source: 'InfoMoney Brasil' },\n  { url: 'https://exame.com/feed/',                                                 source: 'Exame' },\n  { url: 'https://braziljournal.com/feed/',                                         source: 'Brazil Journal' },\n  { url: 'https://neofeed.com.br/feed/',                                            source: 'NeoFeed' },\n  { url: 'https://www.moneytimes.com.br/feed/',                                     source: 'MoneyTimes' },\n  { url: 'https://pox.globo.com/rss/epocanegocios',                                 source: 'Época Negócios' },\n  { url: 'https://einvestidor.estadao.com.br/feed/',                                source: 'E-Investidor' },\n  { url: 'https://feeds.folha.uol.com.br/mercado/rss091.xml',                       source: 'Folha Mercado' },\n  { url: 'https://www.cnnbrasil.com.br/feed/',                                      source: 'CNN Brasil' },\n  { url: 'https://oglobo.globo.com/economia/rss.xml',                               source: 'O Globo Economia' },\n  { url: 'https://rss.folha.uol.com.br/poder/',                                     source: 'Folha Poder' },\n  { url: 'https://www.estadao.com.br/economia/rss2.xml',                            source: 'Estadão Economia' },\n  { url: 'https://g1.globo.com/economia/rss2.xml',                                  source: 'G1 Economia' },\n\n  // ─── Nacionais (Brasil) - Agências & Jornalismo ───\n  { url: 'https://agenciabrasil.ebc.com.br/feed/',                                  source: 'Agência Brasil' },\n  { url: 'https://agenciabrasil.ebc.com.br/rss/economia/feed.xml',                  source: 'Agência Brasil Economia' },\n  { url: 'https://startupi.com.br/feed/',                                           source: 'Startupi' },\n  { url: 'https://startse.com/feed/',                                               source: 'Startse' },\n  { url: 'https://nexojornal.com.br/feed/',                                         source: 'Nexo Jornal' },\n  { url: 'https://jornal.usp.br/feed/',                                             source: 'Jornal da USP' },\n\n  // ─── Nacionais (Brasil) - Startups & Empreendedorismo ───\n  { url: 'https://g1.globo.com/pegn/rss.xml',                                       source: 'PEGN Empreendedorismo' },\n  { url: 'https://sebrae.com.br/sites/PortalSebrae/rss',                            source: 'Sebrae Notícias' },\n  { url: 'https://agenciasebrae.com.br/feed/',                                      source: 'Agência Sebrae' },\n\n  // ─── Nacionais (Brasil) - Mercado Financeiro ───\n  { url: 'http://www.cvm.gov.br/feed/decisoes.xml',                                 source: 'CVM Decisões' },\n  { url: 'https://www.b3.com.br/data/rss/suporteanegociacao.xml',                   source: 'B3 Notícias' },\n\n  // ─── Google News RSS (Coringa) ───\n  { url: 'https://news.google.com/rss/search?q=when:24h+%22intelig%C3%AAncia+artificial%22&hl=pt-BR&gl=BR&ceid=BR:pt-419',\n    source: 'Google News AI (Brasil 24h)' },\n  { url: 'https://news.google.com/rss/search?q=site:reuters.com+artificial+intelligence+when:24h&hl=en-US&gl=US&ceid=US:en',\n    source: 'Google News Reuters AI' },\n  { url: 'https://news.google.com/rss/search?q=%22AI%22+(funding+OR+raised+OR+valuation)+when:48h&hl=en-US&gl=US&ceid=US:en',\n    source: 'Google News AI Funding/Venture' }\n];\n\nconst MAX_POR_FEED  = 30;\nconst FEED_TIMEOUT  = 12000;\nconst LIMITE_DIAS   = 3;   // ← só notícias dos últimos N dias\nconst CORTE         = Date.now() - LIMITE_DIAS * 24 * 3600 * 1000;\n\n// ══════════════════════════════════════════════════════════\n// HELPERS\n// ══════════════════════════════════════════════════════════\nfunction tag(xml, name) {\n  const m = xml.match(new RegExp('<' + name + '[^>]*>([\\\\s\\\\S]*?)<\\\\/' + name + '>', 'i'));\n  if (!m) return '';\n  return m[1].replace(/^\\s*<!\\[CDATA\\[/, '').replace(/\\]\\]>\\s*$/, '').trim();\n}\n\nfunction stripHtml(s) {\n  return String(s || '').replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim();\n}\n\n// Parse robusto de data RSS → timestamp (ms). Retorna 0 se inválida.\nfunction parseData(str) {\n  if (!str) return 0;\n  let t = new Date(str).getTime();\n  if (!isNaN(t)) return t;\n  // tenta limpar sufixos de timezone problemáticos (ex: \"GMT\", \"UTC\", \"+0000\")\n  const limpo = String(str).replace(/\\s*(GMT|UTC)?\\s*[+-]\\d{4}.*$/i, '').trim();\n  t = new Date(limpo).getTime();\n  return isNaN(t) ? 0 : t;\n}\n\nfunction normalizarImagem(url) {\n  if (!url || typeof url !== 'string') return '';\n  url = url.trim();\n  if (!url.startsWith('http')) return '';\n  url = url.replace(/^http:\\/\\//i, 'https://');\n  url = url.replace(/[?&](utm_[^=&]+|fbclid|gclid|ref|source)=[^&]*/gi, '');\n  url = url.replace(/[?&]+$/, '').replace(/\\?&/, '?');\n  if (/\\/(spacer|blank|pixel|1x1|transparent)\\.(gif|png)/i.test(url)) return '';\n  if (/feeds\\.feedburner\\.com.*~ff~/.test(url)) return '';\n  return url;\n}\n\n// ══════════════════════════════════════════════════════════\n// EXTRAÇÃO DE IMAGEM — 7 estratégias em cascata\n// ══════════════════════════════════════════════════════════\nfunction extrairImagem(itemXml, descricao, contentEncoded) {\n  let img = '';\n\n  const m1 = itemXml.match(/<media:thumbnail[^>]+url=[\"']([^\"']+)[\"']/i);\n  if (m1 && (img = normalizarImagem(m1[1]))) return img;\n\n  const m2a = itemXml.match(/<media:content[^>]+url=[\"']([^\"']+)[\"'][^>]*(?:medium=[\"']image[\"']|type=[\"']image)/i);\n  const m2b = itemXml.match(/<media:content[^>]+(?:medium=[\"']image[\"']|type=[\"']image)[^>]*url=[\"']([^\"']+)[\"']/i);\n  if ((m2a || m2b) && (img = normalizarImagem((m2a || m2b)[1]))) return img;\n\n  const m3 = itemXml.match(/<enclosure[^>]+url=[\"']([^\"']+)[\"'][^>]+type=[\"']image/i)\n          || itemXml.match(/<enclosure[^>]+type=[\"']image[^>]+url=[\"']([^\"']+)[\"']/i)\n          || itemXml.match(/<enclosure[^>]+url=[\"']([^\"']+\\.(?:jpg|jpeg|png|gif|webp))[\"']/i);\n  if (m3 && (img = normalizarImagem(m3[1]))) return img;\n\n  const m4 = itemXml.match(/<itunes:image[^>]+href=[\"']([^\"']+)[\"']/i);\n  if (m4 && (img = normalizarImagem(m4[1]))) return img;\n\n  const m5 = itemXml.match(/<image[^>]*>\\s*<url>([^<]+)<\\/url>/i);\n  if (m5 && (img = normalizarImagem(m5[1]))) return img;\n\n  const conteudo = (contentEncoded || descricao || '');\n  const imgs = [...conteudo.matchAll(/<img[^>]+src=[\"']([^\"']+)[\"']/gi)];\n  for (const m of imgs) {\n    const candidato = normalizarImagem(m[1]);\n    if (candidato) return candidato;\n  }\n\n  const m7 = itemXml.match(/https?:\\/\\/[^\\s\"'<>]+\\.(?:jpg|jpeg|png|gif|webp)(?:\\?[^\\s\"'<>]*)?/i);\n  if (m7 && (img = normalizarImagem(m7[0]))) return img;\n\n  return '';\n}\n\n// ══════════════════════════════════════════════════════════\n// FETCH DOS FEEDS (paralelo)\n// ══════════════════════════════════════════════════════════\nconst respostas = await Promise.all(\n  feeds.map((feed) =>\n    httpRequest({\n      method: 'GET',\n      url: feed.url,\n      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; HonorixPulse RSS Reader)' },\n      json: false,\n      timeout: FEED_TIMEOUT\n    })\n      .then((r) => ({ feed, xml: typeof r === 'string' ? r : String(r) }))\n      .catch((e) => ({ feed, error: (e && e.message) || String(e) }))\n  )\n);\n\n// ══════════════════════════════════════════════════════════\n// PARSE + FILTRO DE RECÊNCIA\n// ══════════════════════════════════════════════════════════\nconst out = [];\nlet ok = 0, falhas = 0;\nlet comImagem = 0, semImagem = 0;\nlet descartadasVelhas = 0, semData = 0;\n\nfor (const r of respostas) {\n  if (r.error) {\n    falhas++;\n    console.log(`[RSS] ✖ FALHOU ${r.feed.source}: ${r.error}`);\n    continue;\n  }\n  const itens = (r.xml.match(/<item[\\s\\S]*?<\\/item>/gi) || []).slice(0, MAX_POR_FEED);\n  let n = 0, comImg = 0;\n\n  for (const it of itens) {\n    const title = stripHtml(tag(it, 'title'));\n    let link = stripHtml(tag(it, 'link'));\n    if (!link) {\n      const g = it.match(/<guid[^>]*>([\\s\\S]*?)<\\/guid>/i);\n      if (g) link = stripHtml(g[1]);\n    }\n    if (!title || !link || !link.startsWith('http')) continue;\n\n    // ── Data + filtro de recência ──\n    const dataRaw = tag(it, 'pubDate') || tag(it, 'dc:date') || '';\n    const ts = parseData(dataRaw);\n\n    if (ts === 0) {\n      // sem data válida: NÃO usa \"agora\" como antes (isso mascarava notícia velha).\n      // Descarta, pois não dá pra garantir recência.\n      semData++;\n      continue;\n    }\n    if (ts < CORTE) {\n      descartadasVelhas++;\n      continue;\n    }\n\n    const descricao    = tag(it, 'description');\n    const contentEnc   = tag(it, 'content:encoded');\n    const imagem_url   = extrairImagem(it, descricao, contentEnc);\n    const desc_limpa   = stripHtml(descricao);\n\n    if (imagem_url) { comImagem++; comImg++; } else { semImagem++; }\n\n    out.push({ json: {\n      title:       title,\n      link:        link,\n      description: desc_limpa,\n      body:        desc_limpa,\n      source:      r.feed.source,\n      date:        new Date(ts).toISOString(),   // ← sempre ISO válido\n      author:      stripHtml(tag(it, 'dc:creator') || tag(it, 'author')),\n      imagem_url:  imagem_url,\n      tem_imagem:  !!imagem_url,\n      tipo:        'noticia'\n    }});\n    n++;\n  }\n  ok++;\n  console.log(`[RSS] ✔ ${r.feed.source}: ${n} notícias (${comImg} com imagem)`);\n}\n\nconst pctImagem = out.length > 0 ? Math.round((comImagem / out.length) * 100) : 0;\nconsole.log(`[RSS] ───────────────────────────────────────`);\nconsole.log(`[RSS] Portais: ${ok} OK · ${falhas} falhas`);\nconsole.log(`[RSS] Aceitas: ${out.length} · Velhas (>${LIMITE_DIAS}d): ${descartadasVelhas} · Sem data válida: ${semData}`);\nconsole.log(`[RSS] Imagens: ${comImagem} com · ${semImagem} sem (${pctImagem}% cobertura)`);\n\nif (out.length === 0) {\n  throw new Error('Nenhuma notícia recente coletada');\n}\n\nreturn out;"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                32,
+                112
+            ],
+            "id": "1be30f16-5a19-4a8b-ba05-1723895db43d",
+            "name": "Coletar Notícias RSS Ai e Bussines"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// PREPARAR PERFIS DO X (54 perfis monitorados)\n// \n// Lista balanceada cobrindo jornalistas, comentaristas, \n// políticos de diferentes espectros, autoridades e mídia.\n// ══════════════════════════════════════════════════════════\nconst handles = [\n  // ─── BUSINESS / ECONOMIA / MERCADO (BR + Internacional) ───\n  'blogdosakamoto', 'leandronarloch', 'poder360',\n  'oantagonista', 'infomoney', 'BrazilJournal',\n  'Tiagogreis', 'morganhousel', 'BrianFeroldi',\n  'LizAnnSonders', 'TheEconomist',\n  'exame', 'neofeed_', 'startse',\n  'marthagabriel', 'nubank',\n  'space', 'liberdade', 'république',\n  'FinancialTimes', 'WSJbusiness', 'valoreconomico',\n  'EstadaoEconomia', 'UOLEconomia',\n\n  // ─── IA / INTELIGÊNCIA ARTIFICIAL (BR + Internacional) ───\n  'adamuchigabriel', 'marthagabriel', 'priscilareis.ai',\n  'blogdosakamoto', 'leandronarloch',\n  'sama', 'karpathy', 'AndrewYNg', 'ID_AA_Carmack',\n  'lexfridman', 'ylecun', 'rowancheung',\n  'alliekmiller', 'OpenAI', 'AnthropicAI',\n  'GoogleDeepMind', 'filipededeschamps',\n\n  // ─── IA + BUSINESS (Interseção forte) ───\n  'poder360', 'oantagonista', 'alliekmiller',\n  'mattshumer_', 'sama', 'AndrewYNg',\n  'startse', 'BrazilJournal',\n  'space', 'liberdade', 'république',\n  'FinancialTimes', 'WSJbusiness', 'valoreconomico',\n  'EstadaoEconomia', 'UOLEconomia',\n\n  // ─── BIG TECH LEADERS (CEOs & Líderes) ───\n  'satyanadella', 'sama', 'karpathy', 'ylecun',\n  'microsoft', 'apple', 'samsung',\n\n  // ─── COMENTARISTAS / ANALISTAS (BR) ───\n  'Tiagogreis', 'adamuchigabriel', 'marthagabriel',\n  'filipededeschamps', 'exame', 'infomoney',\n  'valoreconomico', 'EstadaoEconomia', 'UOLEconomia',\n\n  // ─── FONTES OFICIAIS DE IA (Empresas) ───\n  'OpenAI', 'AnthropicAI', 'GoogleDeepMind',\n  'microsoft', 'apple', 'samsung'\n];\n\n// Remove duplicatas e normaliza\nconst handlesUnicos = [...new Set(handles.map(h => h.trim()))];\n\nconsole.log(`[Perfis] ${handlesUnicos.length} handles a coletar`);\n\nreturn handlesUnicos.map((h) => ({ json: { handle: h } }));"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -640,
+                256
+            ],
+            "id": "ebea7eaf-4857-4bbd-b276-c93840be0795",
+            "name": "Preparar Perfis X Ai"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// DETECTAR ENTIDADES · IA & BUSINESS\n// Identifica entidades em tweets/notícias e classifica:\n//   - entities       → [\"OpenAI\", \"Sam Altman\"]\n//   - entity_types   → [\"company\", \"person\"]\n//   - categories     → [\"LLM Lab\"]\n//   - tem_mencao     → true/false\n//\n// Dicionário com 78 entidades mapeadas pra 12 categorias.\n// Word-boundary regex pra evitar false positives.\n// ══════════════════════════════════════════════════════════\n\nconst ENTITIES = {\n\n  // ═══ LLM LABS (8) ═══\n  'OpenAI':           { variations: ['openai', '@openai', 'open ai'],                                type: 'company',  category: 'LLM Lab' },\n  'Anthropic':        { variations: ['anthropic', '@anthropicai'],                                   type: 'company',  category: 'LLM Lab' },\n  'Google DeepMind':  { variations: ['google deepmind', 'deepmind', '@deepmind', '@googledeepmind'], type: 'company',  category: 'LLM Lab' },\n  'xAI':              { variations: ['xai', 'x.ai', '@xai'],                                         type: 'company',  category: 'LLM Lab' },\n  'Mistral AI':       { variations: ['mistral ai', '@mistralai', 'mistral.ai'],                      type: 'company',  category: 'LLM Lab' },\n  'Cohere':           { variations: ['cohere', '@cohere', 'cohere.ai', 'cohere.com'],                type: 'company',  category: 'LLM Lab' },\n  'Inflection AI':    { variations: ['inflection ai', 'inflection.ai', '@inflectionai'],             type: 'company',  category: 'LLM Lab' },\n  'AI21 Labs':        { variations: ['ai21 labs', 'ai21', '@ai21labs'],                              type: 'company',  category: 'LLM Lab' },\n\n  // ═══ BIG TECH (8) ═══\n  'Microsoft':        { variations: ['microsoft', '@microsoft', '$msft'],                            type: 'company',  category: 'Big Tech' },\n  'Google':           { variations: ['google', '@google', 'alphabet', '$googl', '$goog'],            type: 'company',  category: 'Big Tech' },\n  'Meta':             { variations: ['meta platforms', 'meta ai', '$meta', 'facebook ai'],           type: 'company',  category: 'Big Tech' },\n  'Apple':            { variations: ['apple', '@apple', '$aapl', 'apple intelligence'],              type: 'company',  category: 'Big Tech' },\n  'Amazon':           { variations: ['amazon', '@amazon', '$amzn', 'aws'],                           type: 'company',  category: 'Big Tech' },\n  'Nvidia':           { variations: ['nvidia', '@nvidia', '$nvda'],                                  type: 'company',  category: 'Big Tech' },\n  'Tesla':            { variations: ['tesla', '@tesla', '$tsla'],                                    type: 'company',  category: 'Big Tech' },\n  'IBM':              { variations: ['ibm', '@ibm', 'watsonx'],                                      type: 'company',  category: 'Big Tech' },\n\n  // ═══ AI HARDWARE (6) ═══\n  'AMD':              { variations: ['amd', '@amd', '$amd', 'instinct mi300', 'instinct mi325'],     type: 'company',  category: 'AI Hardware' },\n  'Cerebras':         { variations: ['cerebras', '@cerebrassystems'],                                type: 'company',  category: 'AI Hardware' },\n  'Graphcore':        { variations: ['graphcore', '@graphcoreai'],                                   type: 'company',  category: 'AI Hardware' },\n  'Groq':             { variations: ['groq', '@groqinc', 'groq inc'],                                type: 'company',  category: 'AI Hardware' },\n  'Tenstorrent':      { variations: ['tenstorrent', '@tenstorrent'],                                 type: 'company',  category: 'AI Hardware' },\n  'SambaNova':        { variations: ['sambanova', '@sambanovaai'],                                   type: 'company',  category: 'AI Hardware' },\n\n  // ═══ FOUNDATION MODELS (10) ═══\n  'GPT-4':            { variations: ['gpt-4', 'gpt 4', 'gpt4'],                                      type: 'product',  category: 'Model' },\n  'GPT-5':            { variations: ['gpt-5', 'gpt 5', 'gpt5'],                                      type: 'product',  category: 'Model' },\n  'GPT-6':            { variations: ['gpt-6', 'gpt 6', 'gpt6'],                                      type: 'product',  category: 'Model' },\n  'Claude':           { variations: ['claude opus', 'claude sonnet', 'claude haiku', 'claude 3', 'claude 4', 'claude 5'], type: 'product', category: 'Model' },\n  'Gemini':           { variations: ['gemini pro', 'gemini ultra', 'gemini flash', 'gemini 2', 'gemini 3'], type: 'product', category: 'Model' },\n  'Llama':            { variations: ['llama 3', 'llama 4', 'llama-3', 'llama-4', 'meta llama'],      type: 'product',  category: 'Model' },\n  'Mistral Large':    { variations: ['mistral large', 'mistral medium', 'mistral small'],            type: 'product',  category: 'Model' },\n  'Grok':             { variations: ['grok 2', 'grok 3', 'grok-2', 'grok-3'],                        type: 'product',  category: 'Model' },\n  'Phi':              { variations: ['phi-3', 'phi 3', 'phi-4', 'phi 4', 'microsoft phi'],           type: 'product',  category: 'Model' },\n  'DeepSeek':         { variations: ['deepseek', 'deepseek-v3', 'deepseek r1'],                      type: 'product',  category: 'Model' },\n\n  // ═══ AI AGENTS / PRODUCTS (6) ═══\n  'ChatGPT':          { variations: ['chatgpt', 'chat gpt', 'chat-gpt'],                             type: 'product',  category: 'AI Agents' },\n  'Cursor':           { variations: ['cursor.com', 'cursor ai', '@cursor_ai'],                       type: 'product',  category: 'AI Agents' },\n  'GitHub Copilot':   { variations: ['github copilot', 'gh copilot'],                                type: 'product',  category: 'AI Agents' },\n  'Devin':            { variations: ['devin ai', 'cognition labs', 'cognition ai'],                  type: 'product',  category: 'AI Agents' },\n  'Replit Agent':     { variations: ['replit agent', 'replit ai'],                                   type: 'product',  category: 'AI Agents' },\n  'Perplexity':       { variations: ['perplexity', '@perplexity_ai'],                                type: 'company',  category: 'AI Agents' },\n\n  // ═══ ROBOTICS (5) ═══\n  'Figure AI':        { variations: ['figure ai', 'figure 02', 'figure 01', '@figure_robot'],        type: 'company',  category: 'Robotics' },\n  'Boston Dynamics':  { variations: ['boston dynamics', '@bostondynamics', 'atlas robot'],           type: 'company',  category: 'Robotics' },\n  'Tesla Optimus':    { variations: ['tesla optimus', 'optimus robot', 'tesla bot'],                 type: 'product',  category: 'Robotics' },\n  'Agility Robotics': { variations: ['agility robotics', 'digit robot', '@agilityrobotics'],         type: 'company',  category: 'Robotics' },\n  '1X Technologies':  { variations: ['1x technologies', '1x robot', '@1x_tech'],                     type: 'company',  category: 'Robotics' },\n\n  // ═══ OPEN SOURCE / INFRA (4) ═══\n  'Hugging Face':     { variations: ['hugging face', 'huggingface', '@huggingface'],                 type: 'company',  category: 'Open Source' },\n  'Stability AI':     { variations: ['stability ai', 'stable diffusion', '@stabilityai'],            type: 'company',  category: 'Open Source' },\n  'Together AI':      { variations: ['together ai', '@togethercompute', 'together.ai'],              type: 'company',  category: 'Open Source' },\n  'Replicate':        { variations: ['replicate.com', '@replicatehq'],                               type: 'company',  category: 'Open Source' },\n\n  // ═══ AI FOUNDERS / RESEARCHERS (12) ═══\n  'Sam Altman':       { variations: ['sam altman', '@sama'],                                         type: 'person',   category: 'AI Founder' },\n  'Dario Amodei':     { variations: ['dario amodei', '@darioamodei'],                                type: 'person',   category: 'AI Founder' },\n  'Sundar Pichai':    { variations: ['sundar pichai', '@sundarpichai'],                              type: 'person',   category: 'AI Founder' },\n  'Satya Nadella':    { variations: ['satya nadella', '@satyanadella'],                              type: 'person',   category: 'AI Founder' },\n  'Mark Zuckerberg':  { variations: ['mark zuckerberg', '@finkd', 'zuck'],                           type: 'person',   category: 'AI Founder' },\n  'Jensen Huang':     { variations: ['jensen huang', '@nvidia_jensen'],                              type: 'person',   category: 'AI Founder' },\n  'Elon Musk':        { variations: ['elon musk', '@elonmusk'],                                      type: 'person',   category: 'AI Founder' },\n  'Demis Hassabis':   { variations: ['demis hassabis', '@demishassabis'],                            type: 'person',   category: 'AI Founder' },\n  'Mira Murati':      { variations: ['mira murati', '@miramurati'],                                  type: 'person',   category: 'AI Founder' },\n  'Andrej Karpathy':  { variations: ['andrej karpathy', '@karpathy'],                                type: 'person',   category: 'AI Researcher' },\n  'Yann LeCun':       { variations: ['yann lecun', '@ylecun'],                                       type: 'person',   category: 'AI Researcher' },\n  'Geoffrey Hinton':  { variations: ['geoffrey hinton', 'geoff hinton', '@geoffreyhinton'],          type: 'person',   category: 'AI Researcher' },\n\n  // ═══ AI VENTURE CAPITAL (3) ═══\n  'a16z':             { variations: ['a16z', 'andreessen horowitz', '@a16z'],                        type: 'company',  category: 'Funding' },\n  'Sequoia':          { variations: ['sequoia capital', '@sequoia'],                                 type: 'company',  category: 'Funding' },\n  'Lightspeed':       { variations: ['lightspeed venture', 'lightspeed partners', '@lightspeedvp'],  type: 'company',  category: 'Funding' },\n\n  // ═══ HEALTHCARE AI (3) ═══\n  'Insilico Medicine':{ variations: ['insilico medicine', 'insilico.com'],                           type: 'company',  category: 'Healthcare' },\n  'Recursion':        { variations: ['recursion pharmaceuticals', '@recursionpharma', '$rxrx'],      type: 'company',  category: 'Healthcare' },\n  'Atomwise':         { variations: ['atomwise', '@atomwise'],                                       type: 'company',  category: 'Healthcare' },\n\n  // ═══ BRAZILIAN BIG TECH (5) ═══\n  'Nubank':           { variations: ['nubank', '@nubank', '$nu'],                                    type: 'company',  category: 'Brasil Tech' },\n  'iFood':            { variations: ['ifood', '@ifood'],                                             type: 'company',  category: 'Brasil Tech' },\n  'Mercado Livre':    { variations: ['mercado livre', 'mercado libre', '@mercadolivre', '$meli'],    type: 'company',  category: 'Brasil Tech' },\n  'Stone':            { variations: ['stone co', 'stoneco', '@stoneco', '$stne'],                    type: 'company',  category: 'Brasil Tech' },\n  'Magalu':           { variations: ['magalu', 'magazine luiza', '@magazineluiza', '$mglu3'],        type: 'company',  category: 'Brasil Tech' },\n\n  // ═══ BRAZILIAN FOUNDERS / VOICES (4) ═══\n  'David Velez':      { variations: ['david vélez', 'david velez'],                                  type: 'person',   category: 'Brasil Founder' },\n  'Sergio Furio':     { variations: ['sergio furio'],                                                type: 'person',   category: 'Brasil Founder' },\n  'Martha Gabriel':   { variations: ['martha gabriel', '@marthagabriel'],                            type: 'person',   category: 'Brasil Voice' },\n  'Silvio Meira':     { variations: ['silvio meira', '@silviomeira'],                                type: 'person',   category: 'Brasil Voice' },\n\n  // ═══ AI POLICY / REGULATION (4) ═══\n  'EU AI Act':        { variations: ['eu ai act', 'european ai act', 'ai act europeu'],              type: 'topic',    category: 'Policy' },\n  'AGI':              { variations: ['agi', 'artificial general intelligence', 'inteligência geral artificial'], type: 'topic', category: 'Policy' },\n  'AI Safety':        { variations: ['ai safety', 'ai alignment', 'segurança em ia', 'alinhamento de ia'], type: 'topic', category: 'Policy' },\n  'Frontier Models':  { variations: ['frontier model', 'frontier ai', 'modelos de fronteira'],       type: 'topic',    category: 'Policy' }\n};\n\n// ══════════════════════════════════════════════════════════\n// DETECÇÃO (com word boundary que suporta acentos PT/ES)\n// ══════════════════════════════════════════════════════════\nfunction detectarEntidades(texto) {\n  const resultado = { entities: [], entity_types: [], categories: [] };\n  if (!texto) return resultado;\n\n  const textoLower = String(texto).toLowerCase();\n  const entitiesSet   = new Set();\n  const typesSet      = new Set();\n  const categoriesSet = new Set();\n\n  for (const [nome, def] of Object.entries(ENTITIES)) {\n    for (const v of def.variations) {\n      const termo = v.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n      const regex = new RegExp(\n        '(^|[^a-záàâãéèêíìîóòôõúùûçñ0-9])' + termo + '([^a-záàâãéèêíìîóòôõúùûçñ0-9]|$)',\n        'i'\n      );\n      if (regex.test(textoLower)) {\n        entitiesSet.add(nome);\n        typesSet.add(def.type);\n        categoriesSet.add(def.category);\n        break;\n      }\n    }\n  }\n\n  return {\n    entities:     [...entitiesSet],\n    entity_types: [...typesSet],\n    categories:   [...categoriesSet]\n  };\n}\n\n// ══════════════════════════════════════════════════════════\n// PROCESSAMENTO\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\nconst tweetsProcessed = (data.tweets || []).map(t => {\n  const texto = (t.text || '') + ' ' + (t.fullText || '') + ' ' + (t.userName || '');\n  const det = detectarEntidades(texto);\n  return Object.assign({}, t, {\n    entities:     det.entities,\n    entity_types: det.entity_types,\n    categories:   det.categories,\n    candidatos:   det.entities,    // alias pra compatibilidade com nodes antigos\n    tem_mencao:   det.entities.length > 0\n  });\n});\n\nconst noticiasProcessed = (data.noticias || []).map(n => {\n  const texto = (n.title || '') + ' ' + (n.description || '') + ' ' + (n.body || '').substring(0, 2000);\n  const det = detectarEntidades(texto);\n  return Object.assign({}, n, {\n    entities:     det.entities,\n    entity_types: det.entity_types,\n    categories:   det.categories,\n    candidatos:   det.entities,\n    tem_mencao:   det.entities.length > 0\n  });\n});\n\n// ══════════════════════════════════════════════════════════\n// LOGS DE DIAGNÓSTICO\n// ══════════════════════════════════════════════════════════\nconst tweetsCom   = tweetsProcessed.filter(t => t.tem_mencao).length;\nconst noticiasCom = noticiasProcessed.filter(n => n.tem_mencao).length;\nconst tPct = Math.round(tweetsCom   / Math.max(tweetsProcessed.length, 1)   * 100);\nconst nPct = Math.round(noticiasCom / Math.max(noticiasProcessed.length, 1) * 100);\n\nconsole.log('[Entidades] ────────────────────────────────');\nconsole.log('[Entidades] Tweets:   ' + tweetsCom + '/' + tweetsProcessed.length + ' com menção (' + tPct + '%)');\nconsole.log('[Entidades] Notícias: ' + noticiasCom + '/' + noticiasProcessed.length + ' com menção (' + nPct + '%)');\n\n// Top entidades detectadas\nconst allEntities = {};\ntweetsProcessed.concat(noticiasProcessed).forEach(function(item) {\n  (item.entities || []).forEach(function(e) { allEntities[e] = (allEntities[e] || 0) + 1; });\n});\nconsole.log('[Entidades] Top 10 entidades:');\nObject.entries(allEntities)\n  .sort(function(a, b) { return b[1] - a[1]; })\n  .slice(0, 10)\n  .forEach(function(pair) { console.log('           ' + pair[0] + ': ' + pair[1]); });\n\n// Top categorias detectadas\nconst allCategories = {};\ntweetsProcessed.concat(noticiasProcessed).forEach(function(item) {\n  (item.categories || []).forEach(function(c) { allCategories[c] = (allCategories[c] || 0) + 1; });\n});\nconsole.log('[Entidades] Distribuição por categoria:');\nObject.entries(allCategories)\n  .sort(function(a, b) { return b[1] - a[1]; })\n  .forEach(function(pair) { console.log('           ' + pair[0] + ': ' + pair[1]); });\n\n// ══════════════════════════════════════════════════════════\n// SAÍDA (mesmo formato do node anterior)\n// ══════════════════════════════════════════════════════════\nreturn [{\n  json: {\n    tweets:   tweetsProcessed,\n    noticias: noticiasProcessed\n  }\n}];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                704,
+                384
+            ],
+            "id": "aed40bf8-d9f3-4daa-829a-fa10d9f6c858",
+            "name": "Detectar Entidades"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// AGREGAR POR VERTICAL · HONORIX PULSE (IA & BUSINESS)\n// Retorna 2 payloads: 'honorix-global' e 'honorix-brasil'\n// + FILTRO DE RECÊNCIA nas notícias\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\n// ─── Filtro de recência ───\nfunction tsValido(d) {\n  const t = new Date(d).getTime();\n  return isNaN(t) ? 0 : t;\n}\nconst LIMITE_DIAS = 3;\nconst CORTE_AGG = Date.now() - LIMITE_DIAS * 24 * 3600 * 1000;\n\n// Entidades brasileiras (espelho do dicionário em Detectar Entidades)\nconst ENTIDADES_BR = new Set([\n  'Martha Gabriel', 'Silvio Meira', 'Conrado Schlochauer',\n  'David Vélez', 'Sergio Furio',\n  'Nubank', 'Mercado Livre', 'iFood', 'Stone'\n]);\n\n// Fontes brasileiras (recorte por idioma/origem)\nconst FONTES_BR = new Set([\n  'Exame IA', 'Exame Tecnologia', 'Exame Negócios',\n  'InfoMoney', 'TecMundo', 'Startse', 'Nexo Jornal'\n]);\n\n// ───────────────────────────────────────────────────────\n// Classificação BR (entidade brasileira OU fonte brasileira)\n// ───────────────────────────────────────────────────────\nfunction ehBrasileiro(item) {\n  const temEntidadeBR = (item.entities || []).some(e => ENTIDADES_BR.has(e));\n  if (temEntidadeBR) return true;\n  if (FONTES_BR.has(item.source)) return true;\n  const texto = (item.text || item.title || '').toLowerCase();\n  if (/[áàâãéèêíìîóòôõúùûç]/.test(texto)) return true;\n  return false;\n}\n\n// ───────────────────────────────────────────────────────\n// Formatadores (estrutura que o frontend consome)\n// ───────────────────────────────────────────────────────\nfunction formatTweet(t) {\n  return {\n    id: t.id || t.url || `tweet_${Date.now()}_${Math.random()}`,\n    autor: {\n      nome:       t.userName || t.userHandle || 'desconhecido',\n      handle:     t.userHandle || t.username || '',\n      avatar_url: t.userHandle ? `https://unavatar.io/twitter/${t.userHandle}` : ''\n    },\n    texto:            t.text || t.fullText || '',\n    publicado_em:     t.timestamp || t.createdAt || t.isoDate || new Date().toISOString(),\n    likes:            t.likes || 0,\n    retweets:         t.retweets || 0,\n    replies:          t.replies || 0,\n    views:            t.views || 0,\n    sentimento:       t.sentimento_label || 'neutro',\n    sentimento_score: t.sentimento || 0,\n    entities:         t.entities || [],\n    entity_types:     t.entity_types || [],\n    categories:       t.categories || [],\n    periodo:          t.periodo || 'tarde',\n    url:              t.url || '',\n    platform:         'X'\n  };\n}\n\nfunction formatNoticia(n) {\n  return {\n    titulo:           n.title || '',\n    fonte:            n.source || '',\n    resumo:           n.description || (n.body || '').substring(0, 300),\n    publicado_em:     n.date || new Date().toISOString(),\n    autor:            n.author || '',\n    imagem_url:       n.imagem_url || '',\n    tem_imagem:       !!(n.imagem_url),\n    url:              n.link || n.url || '',\n    entities:         n.entities || [],\n    entity_types:     n.entity_types || [],\n    categories:       n.categories || [],\n    sentimento:       n.sentimento_label || 'neutro'\n  };\n}\n\n// ───────────────────────────────────────────────────────\n// Separa por vertical\n// ───────────────────────────────────────────────────────\nconst tweetsGlobal   = [];\nconst tweetsBrasil   = [];\nconst noticiasGlobal = [];\nconst noticiasBrasil = [];\n\nfor (const t of (data.tweets || [])) {\n  const formatado = formatTweet(t);\n  tweetsGlobal.push(formatado);\n  if (ehBrasileiro(t)) tweetsBrasil.push(formatado);\n}\n\nfor (const n of (data.noticias || [])) {\n  const formatada = formatNoticia(n);\n  noticiasGlobal.push(formatada);\n  if (ehBrasileiro(n)) noticiasBrasil.push(formatada);\n}\n\n// ───────────────────────────────────────────────────────\n// Helpers\n// ───────────────────────────────────────────────────────\nfunction agruparPorPeriodo(tweets) {\n  return {\n    manha: tweets.filter(t => t.periodo === 'manha')\n      .sort((a, b) => (b.likes + b.retweets) - (a.likes + a.retweets))\n      .slice(0, 100),\n    tarde: tweets.filter(t => t.periodo === 'tarde')\n      .sort((a, b) => (b.likes + b.retweets) - (a.likes + a.retweets))\n      .slice(0, 100),\n    noite: tweets.filter(t => t.periodo === 'noite')\n      .sort((a, b) => (b.likes + b.retweets) - (a.likes + a.retweets))\n      .slice(0, 100)\n  };\n}\n\nfunction calcularTop10(tweets) {\n  const mp = {};\n  for (const t of tweets) {\n    const tipoMap = {};\n    (t.entities || []).forEach((e, idx) => {\n      tipoMap[e] = (t.entity_types || [])[idx] || 'unknown';\n    });\n    for (const e of (t.entities || [])) {\n      if (!mp[e]) {\n        mp[e] = {\n          nome: e, tipo: tipoMap[e] || 'unknown',\n          mencoes: 0, sentimentos: [], engajamento: 0\n        };\n      }\n      mp[e].mencoes++;\n      mp[e].sentimentos.push(t.sentimento_score || 0);\n      mp[e].engajamento += (t.likes || 0) + (t.retweets || 0);\n    }\n  }\n  return Object.values(mp)\n    .map(c => ({\n      nome:        c.nome,\n      tipo:        c.tipo,\n      mencoes:     c.mencoes,\n      score:       Math.min(100, Math.round((c.mencoes * 5) + (c.engajamento / 100))),\n      sentimento:  c.sentimentos.length\n        ? Math.round(c.sentimentos.reduce((a, b) => a + b, 0) / c.sentimentos.length * 100) / 100\n        : 0,\n      engajamento: c.engajamento\n    }))\n    .sort((a, b) => b.score - a.score)\n    .slice(0, 10);\n}\n\nfunction calcularMetricas(tweets, noticias) {\n  return {\n    total_tweets:   tweets.length,\n    total_noticias: noticias.length,\n    total_mencoes:  tweets.reduce((s, t) => s + ((t.entities || []).length), 0),\n    tweets_manha:   tweets.filter(t => t.periodo === 'manha').length,\n    tweets_tarde:   tweets.filter(t => t.periodo === 'tarde').length,\n    tweets_noite:   tweets.filter(t => t.periodo === 'noite').length,\n    sentimento_medio: tweets.length\n      ? Math.round(tweets.reduce((s, t) => s + (t.sentimento_score || 0), 0) / tweets.length * 100) / 100\n      : 0,\n    distribuicao_sentimento: {\n      bullish: tweets.filter(t => (t.sentimento_score || 0) > 0.3).length,\n      neutro:  tweets.filter(t => Math.abs(t.sentimento_score || 0) <= 0.3).length,\n      bearish: tweets.filter(t => (t.sentimento_score || 0) < -0.3).length\n    },\n    engajamento_total: tweets.reduce((s, t) =>\n      s + (t.likes || 0) + (t.retweets || 0) + (t.replies || 0), 0\n    ),\n    noticias_com_imagem: noticias.filter(n => n.tem_imagem).length\n  };\n}\n\nfunction calcularHeatmap(tweets) {\n  const entidades = [...new Set(tweets.flatMap(t => t.entities || []))]\n    .slice(0, 15);\n  const periodos = ['manha', 'tarde', 'noite'];\n  return entidades.map(entidade => {\n    const celulas = periodos.map(p => ({\n      label: p.charAt(0).toUpperCase() + p.slice(1),\n      valor: tweets.filter(t => t.periodo === p && (t.entities || []).includes(entidade)).length\n    }));\n    return { entidade, celulas, total: celulas.reduce((s, c) => s + c.valor, 0) };\n  }).sort((a, b) => b.total - a.total);\n}\n\nfunction calcularHeatmapDias(tweets) {\n  const entidades = [...new Set(tweets.flatMap(t => t.entities || []))]\n    .slice(0, 15);\n  const hoje = new Date();\n  const dias = [];\n  for (let i = 6; i >= 0; i--) {\n    const d = new Date(hoje);\n    d.setDate(d.getDate() - i);\n    dias.push({\n      label: `${d.getDate()}/${d.getMonth() + 1}`,\n      full:  d.toISOString().split('T')[0]\n    });\n  }\n  return entidades.map(entidade => ({\n    entidade,\n    celulas: dias.map(dia => ({\n      label: dia.label,\n      valor: tweets.filter(t => {\n        try {\n          const td = new Date(t.publicado_em).toISOString().split('T')[0];\n          return td === dia.full && (t.entities || []).includes(entidade);\n        } catch (e) { return false; }\n      }).length\n    }))\n  }));\n}\n\n// ───────────────────────────────────────────────────────\n// Montar payloads (com filtro de recência nas notícias)\n// ───────────────────────────────────────────────────────\nconst payloadGlobal = {\n  vertical_slug:  'honorix-global',\n  tweets:         agruparPorPeriodo(tweetsGlobal),\n  noticias:       noticiasGlobal\n                    .filter(n => tsValido(n.publicado_em) >= CORTE_AGG)\n                    .sort((a, b) => tsValido(b.publicado_em) - tsValido(a.publicado_em))\n                    .slice(0, 200),\n  top10:          calcularTop10(tweetsGlobal),\n  metrics:        calcularMetricas(tweetsGlobal, noticiasGlobal),\n  heatmap:        calcularHeatmap(tweetsGlobal),\n  heatmap_dias:   calcularHeatmapDias(tweetsGlobal)\n};\n\nconst payloadBrasil = {\n  vertical_slug:  'honorix-brasil',\n  tweets:         agruparPorPeriodo(tweetsBrasil),\n  noticias:       noticiasBrasil\n                    .filter(n => tsValido(n.publicado_em) >= CORTE_AGG)\n                    .sort((a, b) => tsValido(b.publicado_em) - tsValido(a.publicado_em))\n                    .slice(0, 200),\n  top10:          calcularTop10(tweetsBrasil),\n  metrics:        calcularMetricas(tweetsBrasil, noticiasBrasil),\n  heatmap:        calcularHeatmap(tweetsBrasil),\n  heatmap_dias:   calcularHeatmapDias(tweetsBrasil)\n};\n\nconsole.log(`[Agregação] (corte: últimos ${LIMITE_DIAS} dias)`);\nconsole.log(`  honorix-global: ${payloadGlobal.metrics.total_tweets} tweets · ${payloadGlobal.noticias.length} notícias recentes`);\nconsole.log(`  honorix-brasil: ${payloadBrasil.metrics.total_tweets} tweets · ${payloadBrasil.noticias.length} notícias recentes`);\n\nreturn [\n  { json: payloadGlobal },\n  { json: payloadBrasil }\n];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1824,
+                240
+            ],
+            "id": "25ce6e7a-c9c4-4663-9ad8-aa28e954b573",
+            "name": "Agregar por Vertical"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// CARREGAR CONFIGURAÇÃO DA VERTICAL · HONORIX PULSE\n// Verticais próprias do Honorix (honorix-global / honorix-brasil)\n// para não colidir com o KikoNews (global / brasil)\n// ══════════════════════════════════════════════════════════\nconst webhookData = $input.first().json;\nconst verticalSlug = webhookData.vertical_slug || 'honorix-global';\n\nconst verticais = {\n  'honorix-global': {\n    slug: 'honorix-global',\n    name: 'Honorix Pulse · Global',\n    keywords: [\n      'artificial intelligence', 'generative ai', 'llm',\n      'ai agents', 'agi', 'machine learning',\n      'ai startup', 'ai funding', 'ai regulation'\n    ],\n    monitored_entities: [\n      'OpenAI', 'Anthropic', 'Google DeepMind', 'xAI', 'Mistral AI',\n      'Microsoft', 'Nvidia', 'Meta', 'Tesla',\n      'Sam Altman', 'Dario Amodei', 'Satya Nadella', 'Jensen Huang'\n    ],\n    filters: { idioma: 'all', regioes: ['global'] }\n  },\n  'honorix-brasil': {\n    slug: 'honorix-brasil',\n    name: 'Honorix Pulse · Brasil',\n    keywords: [\n      'inteligência artificial brasil', 'startup brasil ia',\n      'ia generativa br', 'agentes de ia brasil',\n      'nubank ia', 'mercado livre ia'\n    ],\n    monitored_entities: [\n      'Nubank', 'Mercado Livre', 'iFood', 'Stone',\n      'Martha Gabriel', 'Silvio Meira', 'Conrado Schlochauer',\n      'David Vélez', 'Sergio Furio'\n    ],\n    filters: { idioma: 'pt', regioes: ['BR'] }\n  }\n};\n\nconst config = verticais[verticalSlug] || verticais['honorix-global'];\n\nconsole.log(`[Config] Vertical: ${config.slug} (${config.name})`);\n\nreturn [{ json: config }];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -1088,
+                496
+            ],
+            "id": "ef16a85f-3ce7-4a9f-bd07-1f8e05690fe5",
+            "name": "Carregar Config Vertical"
+        },
+        {
+            "parameters": {
+                "rule": {
+                    "interval": [
+                        {
+                            "triggerAtHour": 8
+                        }
+                    ]
+                }
+            },
+            "type": "n8n-nodes-base.scheduleTrigger",
+            "typeVersion": 1.3,
+            "position": [
+                -1312,
+                400
+            ],
+            "id": "12a84170-877f-42bb-b83c-e347acd9ff7f",
+            "name": "Schedule Trigger"
+        },
+        {
+            "parameters": {
+                "useCustomSchema": true,
+                "tableId": "analises_ia",
+                "fieldsUi": {
+                    "fieldValues": [
+                        {
+                            "fieldId": "titulo",
+                            "fieldValue": "={{ $json.titulo }}"
+                        },
+                        {
+                            "fieldId": "resumo",
+                            "fieldValue": "={{ $json.resumo }}"
+                        },
+                        {
+                            "fieldId": "topicos",
+                            "fieldValue": "={{ $json.topicos }}"
+                        },
+                        {
+                            "fieldId": "sentimento",
+                            "fieldValue": "={{ $json.sentimento }}"
+                        },
+                        {
+                            "fieldId": "num_fontes",
+                            "fieldValue": "={{ $json.num_fontes }}"
+                        },
+                        {
+                            "fieldId": "sentimento",
+                            "fieldValue": "={{ $json.sentimento }}"
+                        },
+                        {
+                            "fieldId": "categoria",
+                            "fieldValue": "={{ $json.categoria }}"
+                        },
+                        {
+                            "fieldId": "watch_for",
+                            "fieldValue": "={{ $json.watch_for }}"
+                        },
+                        {
+                            "fieldId": "impacto",
+                            "fieldValue": "={{ $json.impacto }}"
+                        },
+                        {
+                            "fieldId": "fontes_urls",
+                            "fieldValue": "={{ $json.fontes_urls }}"
+                        },
+                        {
+                            "fieldId": "entidades",
+                            "fieldValue": "={{ $json.entities }}"
+                        },
+                        {
+                            "fieldId": "vertical_id",
+                            "fieldValue": "={{ $json.vertical_id }}"
+                        },
+                        {
+                            "fieldId": "tickers",
+                            "fieldValue": "={{ $json.tickers }}"
+                        }
+                    ]
+                }
+            },
+            "type": "n8n-nodes-base.supabase",
+            "typeVersion": 1,
+            "position": [
+                2976,
+                240
+            ],
+            "id": "a4b06d46-a968-4ea3-b9d2-898d271e9f8b",
+            "name": "Create a row2",
+            "credentials": {
+                "supabaseApi": {
+                    "id": "dBTFW9cZ9ivLX91R",
+                    "name": "Honorix Supabase"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// NORMALIZAR ANÁLISES IA · Honorix Pulse\n// Itera sobre TODOS os items de entrada (1 por vertical)\n// ══════════════════════════════════════════════════════════\n\nconst VERTICAL_IDS = {\n  'honorix-global': 'beb5db91-66e4-4407-a647-19fbd47bf367',\n  'honorix-brasil': '57e49a19-2620-4dac-8873-fa1bfa591e12'\n};\n\nconst SENTIMENTOS_VALIDOS = ['bullish', 'neutro', 'bearish'];\nconst IMPACTOS_VALIDOS    = ['critico', 'alto', 'medio', 'baixo'];\nconst CATEGORIAS_VALIDAS  = [\n  'LLMs','Agents','Robotics','Healthcare','Fintech','Hardware',\n  'Open Source','Funding','M&A','Policy','Research','Enterprise',\n  'Startup','Product Launch'\n];\n\n// ─── parser defensivo ─────────────────────────────────────\nfunction parseJsonSafe(txt) {\n  if (typeof txt !== 'string') return txt;\n  let cleaned = txt.trim();\n  cleaned = cleaned\n    .replace(/^[\\s\\n]*```(?:json|javascript|js)?[\\s\\n]*/i, '')\n    .replace(/[\\s\\n]*```[\\s\\n]*$/i, '')\n    .replace(/^[\\s\\n]*`+\\s*/i, '')\n    .replace(/[\\s\\n]*`+\\s*$/i, '')\n    .trim();\n  try { return JSON.parse(cleaned); } catch (_) {}\n  const i = cleaned.indexOf('{');\n  const j = cleaned.lastIndexOf('}');\n  if (i >= 0 && j > i) {\n    try { return JSON.parse(cleaned.substring(i, j + 1)); } catch (_) {}\n  }\n  const noTrailingCommas = cleaned.replace(/,(\\s*[}\\]])/g, '$1');\n  try { return JSON.parse(noTrailingCommas); } catch (_) {}\n  throw new Error(`JSON inválido: ${cleaned.substring(0, 200)}`);\n}\n\n// ─── ITERA sobre TODOS os items de entrada ────────────────\nconst allInputItems = $input.all();\nconst todosItensValidos = [];\nconst resumoExecucao = [];\n\nfor (let idx = 0; idx < allInputItems.length; idx++) {\n  const inputItem = allInputItems[idx];\n\n  // 1. Resolve vertical_slug deste item específico\n  const verticalSlug = $('Agregar por Vertical')\n    .itemMatching(idx)?.json?.vertical_slug || 'honorix-global';\n  const verticalId = VERTICAL_IDS[verticalSlug];\n\n  if (!verticalId) {\n    console.warn(`[Normalizar] vertical \"${verticalSlug}\" sem UUID — pulando item ${idx}`);\n    continue;\n  }\n\n  // 2. Parseia o output do LLM deste item\n  const raw = inputItem.json.text || inputItem.json.output || '';\n  let parsed;\n  try {\n    parsed = parseJsonSafe(raw);\n  } catch (e) {\n    console.error(`[Normalizar] vertical=${verticalSlug} · parse falhou: ${e.message}`);\n    resumoExecucao.push(`${verticalSlug}: PARSE FAIL`);\n    continue;\n  }\n\n  const analises = Array.isArray(parsed?.analises) ? parsed.analises : [];\n\n  if (analises.length === 0) {\n    console.warn(`[Normalizar] vertical=${verticalSlug} · LLM retornou 0 análises`);\n    resumoExecucao.push(`${verticalSlug}: 0 análises do LLM`);\n    continue;\n  }\n\n  // 3. Validação por análise\n  let aceitas = 0;\n  const erros = [];\n\n  for (let i = 0; i < analises.length; i++) {\n    const a = analises[i] || {};\n\n    const titulo     = String(a.titulo || '').trim().substring(0, 80);\n    const resumo     = String(a.resumo || '').trim().substring(0, 400);\n    const sentimento = SENTIMENTOS_VALIDOS.includes(a.sentimento) ? a.sentimento : 'neutro';\n    const impacto    = IMPACTOS_VALIDOS.includes(a.impacto) ? a.impacto : 'medio';\n    const categoria  = CATEGORIAS_VALIDAS.includes(a.categoria) ? a.categoria : null;\n    const topicos    = Array.isArray(a.topicos)\n      ? a.topicos.slice(0, 8).map(t => String(t).toLowerCase().trim()).filter(Boolean)\n      : [];\n    const fontes     = Array.isArray(a.fontes_urls)\n      ? a.fontes_urls.filter(u => typeof u === 'string' && u.startsWith('http'))\n      : [];\n    const entidades  = Array.isArray(a.entidades)\n      ? a.entidades.slice(0, 8).map(e => String(e).trim()).filter(Boolean)\n      : [];\n    const tickers    = Array.isArray(a.tickers)\n      ? a.tickers.slice(0, 5).map(t => String(t).trim().toUpperCase()).filter(Boolean)\n      : [];\n    const watchFor   = String(a.watch_for || '').trim().substring(0, 200);\n    const numFontes  = Number.isInteger(a.num_fontes) && a.num_fontes > 0\n      ? a.num_fontes\n      : fontes.length;\n\n    if (!titulo)       { erros.push(`#${i}:titulo`); continue; }\n    if (!resumo)       { erros.push(`#${i}:resumo`); continue; }\n    if (numFontes < 1) { erros.push(`#${i}:sem-fonte`); continue; }\n\n    todosItensValidos.push({\n      json: {\n        vertical_id:  verticalId,\n        titulo, resumo, topicos,\n        sentimento, impacto,\n        num_fontes:   numFontes,\n        fontes_urls:  fontes,\n        entidades,\n        entities:     entidades,\n        tickers, categoria,\n        watch_for:    watchFor\n      }\n    });\n    aceitas++;\n  }\n\n  resumoExecucao.push(\n    `${verticalSlug}: ${aceitas}/${analises.length} aceitas` +\n    (erros.length ? ` [descartes: ${erros.join(',')}]` : '')\n  );\n}\n\nconsole.log(`[Normalizar] ${resumoExecucao.join(' | ')} · TOTAL ${todosItensValidos.length} items`);\n\nreturn todosItensValidos;"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                2752,
+                240
+            ],
+            "id": "66deef10-9c8d-45b3-891e-53093bd98f1b",
+            "name": "Code in JavaScript"
+        },
+        {
+            "parameters": {
+                "promptType": "define",
+                "text": "=Você é o social media da Honorix (marca \"IA que opera\", tom confiante e direto).\nGere 4 conteúdos sobre o item abaixo: um post para X (Twitter), um para LinkedIn, uma legenda para Instagram e um prompt em inglês para geração de imagem.\n\nTIPO: {{ $json.tipo_post }}\nCategoria: {{ $json.categoria }}\nTítulo/Conteúdo: {{ $json.titulo }}\nResumo: {{ $json.resumo }}\nFonte: {{ $json.fonte }}\nEntidades: {{ ($json.entities || []).join(', ') }}\n\nCONTEXTO POR TIPO\n- Se TIPO = \"noticia\": é uma notícia quente. Comente o fato e por que importa.\n- Se TIPO = \"tweet\": é uma fala/post de alto engajamento da comunidade. Reaja ou contextualize o ponto, sem fingir que é notícia fechada.\n\nREGRAS GERAIS\n- Português do Brasil (exceto o prompt da imagem, que deve ser em inglês).\n- NÃO inclua a URL no texto (ela é anexada automaticamente depois).\n- Nunca invente dados. Máximo 1 emoji por texto.\n\nREGRAS POR FORMATO\n- X: máx 240 caracteres, gancho forte, 1 a 2 hashtags no fim.\n- LinkedIn: 3 a 6 linhas — gancho, contexto, \"por que importa pra quem opera com IA\", 3 a 5 hashtags.\n- Instagram (instagram_legenda): texto engajador e visual, chame para conferir no \"link da bio\". 3 a 5 hashtags.\n- Prompt de Imagem (manus_prompt): descreva uma arte corporativa, moderna e tecnológica (estilo IA & Business) que ilustre a notícia. Deve ser limpa, sem textos longos. Escreva esse prompt em INGLÊS.\n\nRETORNE APENAS JSON PURO, sem markdown, sem crases:\n{\n  \"x\": \"...\",\n  \"linkedin\": \"...\",\n  \"instagram_legenda\": \"...\",\n  \"manus_prompt\": \"...\"\n}\nO primeiro caractere deve ser { e o último }.\n",
+                "options": {}
+            },
+            "type": "@n8n/n8n-nodes-langchain.agent",
+            "typeVersion": 3.1,
+            "position": [
+                2048,
+                528
+            ],
+            "id": "24364655-478e-438d-ba4d-da0485007c75",
+            "name": "AI Agent"
+        },
+        {
+            "parameters": {
+                "model": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "claude-sonnet-4-6",
+                    "cachedResultName": "Claude Sonnet 4.6"
+                },
+                "options": {}
+            },
+            "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+            "typeVersion": 1.5,
+            "position": [
+                2128,
+                752
+            ],
+            "id": "91ec237c-c6f8-4ddb-8bbb-95721d28100d",
+            "name": "Anthropic Chat Model",
+            "credentials": {
+                "anthropicApi": {
+                    "id": "mkvneZ6KlcmQ8qHz",
+                    "name": "Portal claude nyk"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "jsCode": "function parseJsonSafe(txt){\n  if (typeof txt !== 'string') return txt;\n  let c = String(txt).trim().replace(/^```(?:json)?/i,'').replace(/```$/,'').trim();\n  try { return JSON.parse(c); } catch(_){}\n  const i=c.indexOf('{'), j=c.lastIndexOf('}');\n  if(i>=0&&j>i){ try{ return JSON.parse(c.substring(i,j+1)); }catch(_){} }\n  return { x:'', linkedin:'', instagram_legenda:'', manus_prompt:'' };\n}\n\nconst out = [];\nconst items = $input.all();\n\nfor (let idx=0; idx<items.length; idx++){\n  const raw = items[idx].json.output || items[idx].json.text || '';\n  const p = parseJsonSafe(raw);\n  const orig = $('Selecionar Notícia por Categoria').itemMatching(idx)?.json || {};\n  const url = orig.url || '';\n  \n  // Ignora se não houver nenhum post gerado\n  if (!p.x && !p.linkedin && !p.instagram_legenda) continue;\n\n  out.push({ json: {\n    tipo_post:     orig.tipo_post || 'noticia',\n    categoria:     orig.categoria || '',\n    titulo:        orig.titulo || '',\n    url,\n    imagem_url:    orig.imagem_url || '',\n    post_x:        `${(p.x||'').trim()}${url ? '\\n\\n'+url : ''}`.trim(),\n    post_linkedin: `${(p.linkedin||'').trim()}${url ? '\\n\\n'+url : ''}`.trim(),\n    post_instagram: (p.instagram_legenda || '').trim(),\n    manus_prompt:  (p.manus_prompt || '').trim()\n  }});\n}\n\nconsole.log(`[Posts] ${out.length} posts prontos`);\nreturn out;\n"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                2464,
+                528
+            ],
+            "id": "d01e060a-35af-4d77-91f5-87e01e3c01f5",
+            "name": "Normalizar post"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// SELECIONAR 2 ITENS POR CATEGORIA\n//   item A = notícia mais quente (Trends + RSS, por score)\n//   item B = tweet com mais engajamento da mesma categoria\n// ══════════════════════════════════════════════════════════\nconst data = $input.first().json;\n\n// ─── CONFIG ───\nconst TOP_N_CATEGORIAS = 4;\nconst JANELA_HORAS     = 48;\nconst SCORE_MINIMO     = 22;\nconst MIN_ENTIDADES    = 1;\n\nconst noticias       = data.noticias || [];\nconst tweets         = data.tweets || [];\nconst top10          = data.top10 || data.metrics?.top10 || [];\nconst categoriasRank = data.metrics?.categorias || [];\n\n// Termos do Trends (anexados em _trends pelo Coletar Google Trends1)\nlet trends = [];\ntry {\n  const arr = $('Coletar Google Trends1').all();\n  for (const it of arr) { if (it.json._trends) { trends = it.json._trends; break; } }\n} catch (e) {}\n\nconst entidadesQuentes = new Set(top10.map(t => t.nome));\n\nconst PESO_FONTE = {\n  'TechCrunch AI': 6, 'The Verge': 5, 'Bloomberg Technology': 7,\n  'MIT Technology Review': 6, 'Financial Times Tech': 7, 'WSJ Tech': 7,\n  'The Economist Business': 6, 'Exame IA': 5, 'InfoMoney': 5,\n  'Brazil Journal': 5, 'NeoFeed': 5, 'VentureBeat AI': 5,\n  'Forbes Innovation': 5, 'Ars Technica': 5, 'Stratechery (Ben Thompson)': 6,\n  'Google News Reuters AI': 6\n};\n\nconst agora = Date.now();\n\nfunction boostTrends(n) {\n  const texto = `${n.title || ''} ${(n.entities || []).join(' ')}`.toLowerCase();\n  let boost = 0;\n  for (const t of trends) {\n    if (t.termo && t.termo.length > 3 && texto.includes(t.termo)) boost += 10 + (t.peso * 15);\n  }\n  if (n.via_trends) boost += 6;\n  return boost;\n}\n\nfunction pontuarNoticia(n) {\n  let score = 0;\n  const ents = n.entities || [];\n  score += ents.length * 3;\n  score += ents.filter(e => entidadesQuentes.has(e)).length * 8;\n  score += n.tem_imagem ? 3 : 0;\n  score += PESO_FONTE[n.source] || 2;\n  let ageH = 999;\n  try { ageH = (agora - new Date(n.date).getTime()) / 3600000; } catch (e) {}\n  if (ageH >= 0 && ageH <= JANELA_HORAS) score += (JANELA_HORAS - ageH) * 0.4;\n  score += boostTrends(n);\n  return Math.round(score * 10) / 10;\n}\n\nfunction engajamentoTweet(t) {\n  return (t.likes || 0) + (t.retweets || 0) * 2 + (t.replies || 0) + (t.quotes || 0);\n}\n\nconst candidatasNoticia = noticias\n  .filter(n => (n.categories || []).length > 0 && n.title && (n.link || n.url))\n  .filter(n => (n.entities || []).length >= MIN_ENTIDADES)\n  .map(n => ({ ...n, _score: pontuarNoticia(n) }));\n\nlet categorias = categoriasRank.map(c => c.categoria);\nif (!categorias.length) {\n  categorias = [...new Set(candidatasNoticia.flatMap(n => n.categories || []))];\n}\n\nconst usadasNoticia = new Set();\nconst out = [];\nlet catsUsadas = 0;\n\nfor (const cat of categorias) {\n  if (catsUsadas >= TOP_N_CATEGORIAS) break;\n\n  // ── A) Notícia mais quente da categoria ──\n  const noticiaTop = candidatasNoticia\n    .filter(n => (n.categories || []).includes(cat))\n    .filter(n => !usadasNoticia.has(n.link || n.url))\n    .sort((a, b) => b._score - a._score)[0];\n\n  if (!noticiaTop || noticiaTop._score < SCORE_MINIMO) {\n    console.log(`[Posts] ${cat} sem notícia forte (score < ${SCORE_MINIMO}) — pulando categoria`);\n    continue;\n  }\n  usadasNoticia.add(noticiaTop.link || noticiaTop.url);\n\n  out.push({ json: {\n    tipo_post:  'noticia',\n    categoria:  cat,\n    titulo:     noticiaTop.title,\n    resumo:     (noticiaTop.description || '').substring(0, 300),\n    fonte:      noticiaTop.source || '',\n    url:        noticiaTop.link || noticiaTop.url,\n    imagem_url: noticiaTop.imagem_url || '',\n    entities:   (noticiaTop.entities || []).slice(0, 6),\n    via_trends: !!noticiaTop.via_trends,\n    score:      noticiaTop._score\n  }});\n\n  // ── B) Tweet com mais engajamento da mesma categoria ──\n  const tweetTop = tweets\n    .filter(t => (t.categories || []).includes(cat))\n    .sort((a, b) => engajamentoTweet(b) - engajamentoTweet(a))[0];\n\n  if (tweetTop) {\n    out.push({ json: {\n      tipo_post:    'tweet',\n      categoria:    cat,\n      titulo:       (tweetTop.text || '').substring(0, 120),\n      resumo:       (tweetTop.text || '').substring(0, 280),\n      fonte:        `@${tweetTop.userHandle || tweetTop.userName || ''}`,\n      url:          tweetTop.url || '',\n      imagem_url:   '',\n      entities:     (tweetTop.entities || []).slice(0, 6),\n      engajamento:  engajamentoTweet(tweetTop),\n      likes:        tweetTop.likes || 0,\n      retweets:     tweetTop.retweets || 0\n    }});\n  }\n\n  catsUsadas++;\n}\n\nconsole.log(`[Posts] ${out.length} itens (${catsUsadas} categorias × notícia+tweet)`);\nreturn out;"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1824,
+                528
+            ],
+            "id": "f4d499bc-b706-41b1-8397-f651a3c5ea6e",
+            "name": "Selecionar Notícia por Categoria"
+        },
+        {
+            "parameters": {
+                "jsCode": "// ══════════════════════════════════════════════════════════\n// COLETAR GOOGLE TRENDS (trending searches BR + US)\n// RSS público — sem chave. Retorna termos quentes p/ boost de score.\n// ══════════════════════════════════════════════════════════\nconst httpRequest = this.helpers.httpRequest.bind(this.helpers);\n\nconst fontes = [\n  { url: 'https://trends.google.com/trending/rss?geo=BR', regiao: 'BR' },\n  { url: 'https://trends.google.com/trending/rss?geo=US', regiao: 'US' }\n];\n\nfunction tag(xml, name) {\n  const m = xml.match(new RegExp('<' + name + '[^>]*>([\\\\s\\\\S]*?)<\\\\/' + name + '>', 'i'));\n  if (!m) return '';\n  return m[1].replace(/^\\s*<!\\[CDATA\\[/, '').replace(/\\]\\]>\\s*$/, '').trim();\n}\n\nconst termos = [];\n\nfor (const f of fontes) {\n  try {\n    const xml = await httpRequest({\n      method: 'GET', url: f.url, json: false, timeout: 12000,\n      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; HonorixPulse)' }\n    });\n    const itens = (String(xml).match(/<item[\\s\\S]*?<\\/item>/gi) || []);\n    for (const it of itens) {\n      const titulo = tag(it, 'title');\n      const traffic = tag(it, 'ht:approx_traffic') || '0';\n      if (!titulo) continue;\n      // volume aproximado: \"20.000+\" -> 20000\n      const vol = parseInt(String(traffic).replace(/[^\\d]/g, ''), 10) || 0;\n      termos.push({\n        termo: titulo.toLowerCase().trim(),\n        traffic: vol,\n        regiao: f.regiao\n      });\n    }\n    console.log(`[Trends] ${f.regiao}: ${itens.length} termos`);\n  } catch (e) {\n    console.log(`[Trends] Erro ${f.regiao}: ${e.message}`);\n  }\n}\n\n// Normaliza traffic pra 0..1 (pra usar como peso depois)\nconst maxTraffic = Math.max(1, ...termos.map(t => t.traffic));\nconst termosNorm = termos.map(t => ({\n  ...t,\n  peso: Math.round((t.traffic / maxTraffic) * 100) / 100\n}));\n\nconsole.log(`[Trends] Total: ${termosNorm.length} termos quentes`);\n\nreturn [{ json: { trends: termosNorm } }];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -192,
+                832
+            ],
+            "id": "ef5558a7-fc09-4b23-a1f6-b63cf2524f51",
+            "name": "Coletar Google Trends"
+        },
+        {
+            "parameters": {
+                "method": "POST",
+                "url": "https://api.manus.ai/v2/task.create",
+                "sendHeaders": true,
+                "headerParameters": {
+                    "parameters": [
+                        {
+                            "name": "x-manus-api-key",
+                            "value": "sk-GHm6yFbnQZAojPi2mu9wbBPfflV8v8qGLGdGP1mm_MrrUajKAV6pS6luRaHhawXICfZETAH8q5lCWnJkh2fRC97gl2YQ"
+                        },
+                        {
+                            "name": "Content-Type",
+                            "value": "application/json"
+                        }
+                    ]
+                },
+                "sendBody": true,
+                "specifyBody": "json",
+                "jsonBody": "={\n  \"message\": {\n    \"content\": {{ JSON.stringify($json.prompt_manus) }}\n  },\n  \"project_id\": \"{{ $json.projeto }}\"\n}",
+                "options": {}
+            },
+            "id": "65eea504-bee1-45c6-af34-a1eb62bb8894",
+            "name": "Manus - Criar Task - Raidosgols",
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.2,
+            "position": [
+                3264,
+                544
+            ]
+        },
+        {
+            "parameters": {
+                "text": "={{ $json.post_x }}",
+                "additionalFields": {}
+            },
+            "name": "Publicar no X (Twitter)",
+            "type": "n8n-nodes-base.twitter",
+            "typeVersion": 2,
+            "position": [
+                2992,
+                544
+            ],
+            "id": "0e7d7b8f-d473-49ff-bd76-4b167dbec90b",
+            "credentials": {
+                "twitterOAuth2Api": {
+                    "id": "CU9ROGhSJQz13bMX",
+                    "name": "X account"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "options": {}
+            },
+            "type": "n8n-nodes-base.splitInBatches",
+            "typeVersion": 3,
+            "position": [
+                2672,
+                528
+            ],
+            "id": "31142d57-94b8-4c9b-94ba-3e9e8560645c",
+            "name": "Loop Over Items"
+        }
+    ],
+    "connections": {
+        "Webhook Trigger1": {
+            "main": [
+                [
+                    {
+                        "node": "Carregar Config Vertical",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Registrar Execução": {
+            "main": [
+                [
+                    {
+                        "node": "Coletar Notícias RSS Ai e Bussines",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Preparar Perfis X Ai",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Coletar Tweets Hashtags",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Coletar Tweets Busca",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Coletar Google Trends",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Coletar Tweets Perfis": {
+            "main": [
+                [
+                    {
+                        "node": "Extrair Tweets",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Extrair Tweets": {
+            "main": [
+                [
+                    {
+                        "node": "Merge Tweets",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Coletar Tweets Hashtags": {
+            "main": [
+                [
+                    {
+                        "node": "Merge Tweets",
+                        "type": "main",
+                        "index": 1
+                    }
+                ]
+            ]
+        },
+        "Coletar Tweets Busca": {
+            "main": [
+                [
+                    {
+                        "node": "Merge Tweets",
+                        "type": "main",
+                        "index": 2
+                    }
+                ]
+            ]
+        },
+        "Merge Tweets": {
+            "main": [
+                [
+                    {
+                        "node": "Merge All",
+                        "type": "main",
+                        "index": 1
+                    }
+                ]
+            ]
+        },
+        "Merge All": {
+            "main": [
+                [
+                    {
+                        "node": "Dedupe",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Dedupe": {
+            "main": [
+                [
+                    {
+                        "node": "Detectar Entidades",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Analisar Sentimento": {
+            "main": [
+                [
+                    {
+                        "node": "Classificar Período",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Classificar Período": {
+            "main": [
+                [
+                    {
+                        "node": "Gerar Heatmap",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Gerar Heatmap": {
+            "main": [
+                [
+                    {
+                        "node": "Calcular Métricas",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Calcular Métricas": {
+            "main": [
+                [
+                    {
+                        "node": "Selecionar Notícia por Categoria",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Agregar por Vertical",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Preparar Resposta": {
+            "main": [
+                [
+                    {
+                        "node": "Respond to Webhook1",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Enviar para Supabase": {
+            "main": [
+                [
+                    {
+                        "node": "Gerar Análises IA",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Gerar Análises IA": {
+            "main": [
+                [
+                    {
+                        "node": "Code in JavaScript",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Claude Haiku 4.5": {
+            "ai_languageModel": [
+                [
+                    {
+                        "node": "Gerar Análises IA",
+                        "type": "ai_languageModel",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Coletar Notícias RSS Ai e Bussines": {
+            "main": [
+                [
+                    {
+                        "node": "Merge All",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Preparar Perfis X Ai": {
+            "main": [
+                [
+                    {
+                        "node": "Coletar Tweets Perfis",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Detectar Entidades": {
+            "main": [
+                [
+                    {
+                        "node": "Analisar Sentimento",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Agregar por Vertical": {
+            "main": [
+                [
+                    {
+                        "node": "Enviar para Supabase",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Carregar Config Vertical": {
+            "main": [
+                [
+                    {
+                        "node": "Registrar Execução",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Schedule Trigger": {
+            "main": [
+                [
+                    {
+                        "node": "Carregar Config Vertical",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Create a row2": {
+            "main": [
+                [
+                    {
+                        "node": "Preparar Resposta",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Code in JavaScript": {
+            "main": [
+                [
+                    {
+                        "node": "Create a row2",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "AI Agent": {
+            "main": [
+                [
+                    {
+                        "node": "Normalizar post",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Anthropic Chat Model": {
+            "ai_languageModel": [
+                [
+                    {
+                        "node": "AI Agent",
+                        "type": "ai_languageModel",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Normalizar post": {
+            "main": [
+                [
+                    {
+                        "node": "Loop Over Items",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Selecionar Notícia por Categoria": {
+            "main": [
+                [
+                    {
+                        "node": "AI Agent",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Coletar Google Trends": {
+            "main": [
+                [
+                    {
+                        "node": "Merge Tweets",
+                        "type": "main",
+                        "index": 3
+                    }
+                ]
+            ]
+        },
+        "Manus - Criar Task - Raidosgols": {
+            "main": [
+                [
+                    {
+                        "node": "Normalizar post",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Publicar no X (Twitter)": {
+            "main": [
+                [
+                    {
+                        "node": "Manus - Criar Task - Raidosgols",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Loop Over Items": {
+            "main": [
+                [],
+                [
+                    {
+                        "node": "Publicar no X (Twitter)",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        }
+    },
+    "pinData": {
+        "Schedule Trigger": [
+            {
+                "timestamp": "2026-06-10T14:08:47.864-03:00",
+                "Readable date": "June 10th 2026, 2:08:47 pm",
+                "Readable time": "2:08:47 pm",
+                "Day of week": "Wednesday",
+                "Year": "2026",
+                "Month": "June",
+                "Day of month": "10",
+                "Hour": "14",
+                "Minute": "08",
+                "Second": "47",
+                "Timezone": "America/Sao_Paulo (UTC-03:00)"
+            }
+        ]
+    },
+    "meta": {
+        "templateCredsSetupCompleted": true,
+        "instanceId": "0f1ab9b71297e8a184532726b069dc4df2c9625b4191cf6c51f280ba9b3cb09e"
+    }
+}
